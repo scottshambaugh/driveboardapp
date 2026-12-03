@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+## v26.12.0 (December 3, 2026)
 ### Safety
 - Fixed a stop during motion planning corrupting the controller's I/O pins, which could mask the door interlock, leave an assist on, or disable the laser until reset
 - Fixed several sudden jumps between standstill and full speed that risked lost steps: at the end of raster lines, when a move arrives late, and when resuming from a pause
@@ -14,7 +15,7 @@
 - Ctrl/Cmd+Enter no longer starts a job while the run button is disabled
 - Fixed several race conditions in the stop, resume and homing handling
 
-## v26.08.1 (August 17, 2026)
+## v26.08.2 (August 17, 2026)
 ### New Features
 - Instead of the total duration, a running job now shows the time left for the pass, and for the whole job
 - dba files with repeated raster data now only hold one copy of that data, for reduced filesize and faster run init
