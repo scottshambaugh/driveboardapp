@@ -268,6 +268,19 @@ def test_watchdog_not_tripped_on_brief_gap():
     assert fw.STOPERROR_SERIAL_WATCHDOG not in out
 
 
+@pytest.mark.parametrize(
+    "silence,torn", [(50_000, True), (18_000_000, False)], ids=["brief", "watchdog"]
+)
+def test_watchdog_silence_realigns_a_torn_byte_pair(silence, torn):
+    # a lone byte leaves later pairs off by one, until a watchdog period passes
+    out, _ = fw.run(
+        send=[200] + _status() * 3,
+        pause_before=(1, silence),
+        run_cycles=42_000_000,
+    )
+    assert (fw.STOPERROR_TRANSMISSION_ERROR in out) == torn
+
+
 # ---------------------------------------------------------------------------
 # Laser beam cutoff on interlock (THE beam-kill guarantee).
 #
@@ -520,3 +533,147 @@ def test_assist_de_energised_by_a_stop(on_cmd, bit):
     )
     assert stopped["everhigh"] == 1
     assert stopped["final"] == 0, "assist left energised after a stop"
+
+
+# ---------------------------------------------------------------------------
+# A stop landing inside planner_recalculate empties the buffer, and planning it
+# must not write through a NULL block into the I/O registers.
+# ---------------------------------------------------------------------------
+
+
+def _lines_with_buffer_emptied(at):
+    send = sum((fw.line_program(10 + 3 * k, feedrate=3000) for k in range(1, 6)), [])
+    return fw.run(
+        send=send,
+        run_cycles=6_000_000,
+        empty_buffer_on=at,
+        null_arg_watch="calculate_trapezoid_for_block",
+    )
+
+
+@pytest.mark.parametrize("delay", [0, 60], ids=["on-entry", "mid-pass"])
+def test_stop_inside_planner_recalculate_leaves_the_io_registers_alone(delay):
+    _, _, control = _lines_with_buffer_emptied(None)
+    _, _, info = _lines_with_buffer_emptied(("planner_recalculate", 4, delay))
+    assert info["EMPTIED"] == 1, "the buffer was never emptied, so this proves nothing"
+    assert info["NULLCALLS"] == 0, "planned a NULL block"
+    for reg in ("DDRC", "DDRD", "PORTD"):
+        assert info[reg] == control[reg], f"{reg} changed by planning an empty buffer"
+
+
+# ---------------------------------------------------------------------------
+# A stop while the protocol loop waits for raster data must not eat the first
+# command after the resume.
+# ---------------------------------------------------------------------------
+
+
+# Each stream stops short of its end marker, as when stopped mid-line.
+def _zero_length_raster():
+    # a zero-length move, so the protocol loop drains the pixels
+    return fw.raster_program(0.0, [200] * 8, pixel_width=0.1)[:-2]
+
+
+def _short_raster():
+    # the block ends early and the loop is draining when the stop lands
+    return fw.raster_program(0.1, [200] * 90, pixel_width=0.01, feedrate=6000)[:-2]
+
+
+@pytest.mark.parametrize("raster", [_zero_length_raster, _short_raster], ids=["dropped", "short"])
+def test_first_command_after_stopping_a_raster_is_not_lost(raster):
+    after = fw.double(
+        [fw.CMD_STOP, fw.CMD_SUPERSTATUS, fw.CMD_RESUME, fw.CMD_AIR_ENABLE, fw.CMD_SUPERSTATUS]
+    )
+    _, _, info = fw.run(
+        send=raster() + after,
+        run_cycles=5_000_000,
+        watch_pin=("D", fw.AIR_ASSIST_PORTD_BIT),
+    )
+    assert info["final"] == 1, "the command sent after the resume was eaten as raster data"
+
+
+# ---------------------------------------------------------------------------
+# A move arriving while the last one slows to a stop must ramp the head back up,
+# not jump to full speed. The pauses land it through the deceleration.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("arrival", [5_900_000, 6_100_000, 6_300_000])
+def test_late_move_ramps_the_head_back_up(arrival):
+    first = fw.line_program(40.0, feedrate=4000)
+    second = fw.line_program(80.0, feedrate=4000)
+    _, _, info = fw.run(
+        send=first + second,
+        pause_before=(len(first), arrival),
+        run_cycles=30_000_000,
+        count_portb=fw.X_STEP_PORTB_BIT,
+    )
+    assert info["steps"] > 7000, "the second move never ran"
+    # stepping off from rest sets the floor, about 1.55x step to step
+    assert info["speedup"] < 200, f"speed jumped {info['speedup'] / 100:.1f}x in one step"
+
+
+# ---------------------------------------------------------------------------
+# Homing only takes its home switch as home, any other stop stays a stop.
+# ---------------------------------------------------------------------------
+
+CMD_HOMING = ord("I")
+
+
+def test_stop_during_homing_is_not_taken_as_home():
+    _, _, info = fw.run(
+        send=fw.double([CMD_HOMING, fw.CMD_STOP]),
+        pause_before=(2, 1_000_000),  # well into the drive towards the switch
+        run_cycles=8_000_000,
+        watch_symbol="stop_status",
+    )
+    assert info["final"] == fw.STOPERROR_SERIAL_STOP_REQUEST, "homing swallowed the stop"
+
+
+def test_far_switch_during_homing_is_not_taken_as_home():
+    # x homes towards x1, so x2 tripping on the way is a wiring or direction fault
+    _, _, info = fw.run(
+        send=fw.double([CMD_HOMING]),
+        portc=[fw.LIMIT_PORTC_BIT["x2"]],
+        portc_delay=1_000_000,
+        run_cycles=8_000_000,
+        watch_symbol="stop_status",
+    )
+    assert info["final"] == fw.STOPERROR_LIMIT_HIT["x2"], "homing took the far switch as home"
+
+
+# ---------------------------------------------------------------------------
+# A resume from a pause starts from rest, even mid-path where the move was
+# planned to run at full speed.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pause_at", [2_500_000, 4_500_000, 6_500_000])
+def test_resume_after_pause_starts_from_rest(pause_at):
+    # short enough to finish inside the serial watchdog once the host goes quiet
+    first = fw.line_program(10.0, feedrate=4000)
+    second = fw.line_program(50.0, feedrate=4000)
+    hold = fw.double([fw.CMD_PAUSE]) + _status() * 20 + fw.double([fw.CMD_UNPAUSE])
+    _, _, info = fw.run(
+        send=first + second + hold,
+        pause_before=(len(first + second), pause_at),
+        run_cycles=30_000_000,
+        count_portb=fw.X_STEP_PORTB_BIT,
+    )
+    assert info["steps"] == 4445, "the move did not finish after the resume"
+    # from rest is tens of thousands of cycles a step, full speed under 3000
+    assert info["restart"] > 20_000, f"resumed at {info['restart']} cycles a step"
+
+
+@pytest.mark.parametrize("stop_lead", [31_500, 30_000])
+def test_stop_landing_on_a_home_switch_hit_ends_homing(stop_lead):
+    # these timings land the stop between the switch hit and the back-off
+    trip_at = 1_000_000
+    _, _, info = fw.run(
+        send=fw.double([CMD_HOMING, fw.CMD_STOP]),
+        pause_before=(2, trip_at - stop_lead),
+        portc=[fw.LIMIT_PORTC_BIT["x1"]],
+        portc_delay=trip_at,
+        run_cycles=6_000_000,
+        watch_symbol="stop_requested",
+    )
+    assert info["final"] == 1, "the stop was swallowed and homing carried on"

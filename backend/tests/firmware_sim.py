@@ -224,12 +224,18 @@ def run(
     portc_delay=0,
     watch_pin=None,
     variant="config.driveboardusb.h",
+    empty_buffer_on=None,
+    null_arg_watch=None,
+    pause_before=None,
 ):
     """Run a scenario.
 
     Returns (output_bytes, hello_seen). If watch_symbol and/or count_portb is
     given, returns (output_bytes, hello_seen, info) where info may hold the
     watched symbol's "max"/"final" and the step-pin "steps" edge count.
+    empty_buffer_on=(func, nth, delay) empties the block buffer at that point of
+    the planner, and with it or null_arg_watch info also holds the final
+    DDRC/DDRD/PORTD, the NULL-argument call count and whether the empty landed.
     """
     elf = firmware_elf(variant)
     hbin = harness()
@@ -254,24 +260,31 @@ def run(
         args.append(f"--portc-delay={portc_delay}")
     if watch_pin:
         args.append(f"--watch-pin={watch_pin[0]},{watch_pin[1]}")
-    r = subprocess.run(args, capture_output=True, text=True, timeout=180)
+    if empty_buffer_on:
+        args.append("--empty-buffer-on=" + ",".join(str(x) for x in empty_buffer_on))
+    if null_arg_watch:
+        args.append(f"--null-arg-watch={null_arg_watch}")
+    if pause_before:
+        args.append(f"--pause-before={pause_before[0]},{pause_before[1]}")
+    r = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=180)
     assert r.returncode == 0, f"harness failed: {r.stdout}\n{r.stderr}"
     lines = r.stdout.splitlines()
     out_line = next((ln for ln in lines if ln.startswith("OUT:")), "OUT:")
     hello_line = next((ln for ln in lines if ln.startswith("HELLO=")), "HELLO=0")
     out_bytes = [int(x) for x in out_line[4:].split()]
     hello = hello_line.strip() == "HELLO=1"
-    if watch_symbol or count_portb is not None or watch_pin:
+    if watch_symbol or count_portb is not None or watch_pin or empty_buffer_on or null_arg_watch:
         info = {}
-        for prefix in ("SYM ", "PIN "):
+        for prefix in ("SYM ", "PIN ", "REGS "):
             line = next((ln for ln in lines if ln.startswith(prefix)), "")
             for tok in line.split():
                 if "=" in tok:
                     k, v = tok.split("=")
                     info[k] = int(v)
-        steps_line = next((ln for ln in lines if ln.startswith("STEPS=")), "")
-        if steps_line:
-            info["steps"] = int(steps_line.split("=")[1])
+        for key in ("STEPS", "SPEEDUP", "RESTART"):
+            line = next((ln for ln in lines if ln.startswith(key + "=")), "")
+            if line:
+                info[key.lower()] = int(line.split("=")[1])
         return out_bytes, hello, info
     return out_bytes, hello
 

@@ -168,16 +168,25 @@ SIGNAL(USART_UDRE_vect) {
 }
 
 
-inline uint8_t serial_read() {
-  // return data, advance tail
-  uint8_t data = rx_buffer[rx_buffer_tail];
-  if (++rx_buffer_tail == RX_BUFFER_SIZE) {rx_buffer_tail = 0;}  // increment
-  // Called from both the main loop and the stepper ISR (serial_raster_read),
-  // so this chunk counting must be atomic; otherwise the ISR drops a boundary
-  // mid-increment, fewer CMD_CHUNK_PROCESSED are sent than bytes consumed, and
-  // the host deadlocks mid raster. RESTORESTATE (not FORCEON) keeps interrupts
-  // disabled on exit when called from within the ISR.
+// a resume can empty the buffer between a caller's check and the read
+static bool serial_try_read(uint8_t *data) {
+  bool ok = false;
   ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    if (rx_buffer_tail != rx_buffer_head) {
+      *data = serial_read();
+      ok = true;
+    }
+  }
+  return ok;
+}
+
+
+inline uint8_t serial_read() {
+  uint8_t data;
+  // CMD_RESUME resets the buffer and chunk count from the RX interrupt
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    data = rx_buffer[rx_buffer_tail];
+    if (++rx_buffer_tail == RX_BUFFER_SIZE) {rx_buffer_tail = 0;}  // increment
     rx_buffer_processed++;
     if (rx_buffer_processed >= RX_CHUNK_SIZE) {
       chunks_processed++;
@@ -205,6 +214,8 @@ ISR(WDT_vect) {
       || serial_data_available() || raster_mode) {
     stepper_request_stop(STOPERROR_SERIAL_WATCHDOG);
   }
+  // after a second of silence a lone byte is stale
+  first_transmission = true;
   WDTCSR |= (1 << WDIE);
 }
 
@@ -287,6 +298,8 @@ inline uint8_t serial_protocol_read() {
       // wait, buffer empty
       buffer_underrun_marked = false;
       while (rx_buffer_tail == rx_buffer_head) {
+        // a stop ends raster mode, the next byte is a command
+        if (!raster_mode) { break; }
         // sleep_mode();
         if (!buffer_underrun_marked) {
           protocol_mark_underrun();
@@ -294,8 +307,10 @@ inline uint8_t serial_protocol_read() {
         }
         protocol_idle();
       }
+      if (!raster_mode) { break; }
       // read a byte from the rx buffer
-      uint8_t data = serial_read();
+      uint8_t data;
+      if (!serial_try_read(&data)) { continue; }
       if (data == CMD_RASTER_DATA_END) {
         raster_mode = false;
       }
@@ -305,7 +320,8 @@ inline uint8_t serial_protocol_read() {
   }
   // wait, buffer empty
   buffer_underrun_marked = false;
-  while (rx_buffer_tail == rx_buffer_head) {
+  uint8_t data;
+  while (!serial_try_read(&data)) {
     // sleep_mode();
     if (!buffer_underrun_marked) {
       protocol_mark_underrun();
@@ -313,8 +329,6 @@ inline uint8_t serial_protocol_read() {
     }
     protocol_idle();
   }
-  // read a byte from the rx buffer
-  uint8_t data = serial_read();
   // we have non-raster data
   if (data == CMD_RASTER_DATA_START) {
     raster_mode = true;

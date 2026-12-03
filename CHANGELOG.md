@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Safety
+- Fixed a stop during motion planning corrupting the controller's I/O pins, which could mask the door interlock, leave an assist on, or disable the laser until reset
+- Fixed several sudden jumps between standstill and full speed that risked lost steps: at the end of raster lines, when a move arrives late, and when resuming from a pause
+- Homing now only accepts its home switches, so a stop or the far-side switch during homing leaves the origin unset
+
 ## v26.08.1 (August 17, 2026)
 ### New Features
 - Instead of the total duration, a running job now shows the time left for the pass, and for the whole job

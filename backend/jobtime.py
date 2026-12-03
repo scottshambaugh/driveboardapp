@@ -54,6 +54,7 @@ class JobTimer:
         rate and reference mode between jobs, so the model keeps them too and
         only the timing state clears."""
         self._pending = None  # the move in hand, awaiting its exit speed
+        self._pending_stops = False  # the move in hand ends at a standstill
         self._time = 0.0  # time up to the start of the move in hand
         self._offset = 0  # stream offset that time was reached at
         self._offsets = [0]  # checkpoint offsets, ascending
@@ -84,8 +85,11 @@ class JobTimer:
         """A command on its way to the controller, by protocol character,
         with the stream offset just past it."""
         kind = self._commands.get(command)
-        if kind == "line" or kind == "raster":
+        if kind == "line":
             self._move(byte_offset)
+        elif kind == "raster":
+            # the controller reads the lead-out only after the raster data
+            self._move(byte_offset, stops=True)
         elif kind == "dwell":
             self._flush(0.0, byte_offset)  # a dwell is a full stop either side
             self._time += self._dwell
@@ -157,7 +161,7 @@ class JobTimer:
 
     ################ motion model
 
-    def _move(self, byte_offset):
+    def _move(self, byte_offset, stops=False):
         dx = self._target[0] - self._pos[0]
         dy = self._target[1] - self._pos[1]
         dz = self._target[2] - self._pos[2]
@@ -174,7 +178,8 @@ class JobTimer:
             cos_theta = -(
                 p_dir[0] * direction[0] + p_dir[1] * direction[1] + p_dir[2] * direction[2]
             )
-            v_in = pathoptimizer.junction_speed_cos(cos_theta, min(p_vmax, vmax))
+            if not self._pending_stops:
+                v_in = pathoptimizer.junction_speed_cos(cos_theta, min(p_vmax, vmax))
             self._time += pathoptimizer.trapezoid_time(
                 p_len, p_vmax, pathoptimizer.ACCEL, p_vin, v_in
             )
@@ -182,6 +187,7 @@ class JobTimer:
         # byte_offset, which it has yet to run
         self._advance(byte_offset)
         self._pending = (length, vmax, direction, v_in)
+        self._pending_stops = stops
         self._pos = list(self._target)
 
     def _pending_time(self, v_out):

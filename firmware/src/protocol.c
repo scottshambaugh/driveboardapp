@@ -103,6 +103,7 @@ typedef struct {
 } data_t;
 static data_t pdata;
 
+static bool homing_active = false;              // the buffer runs empty between homing moves
 static volatile bool status_requested;           // when set protocol_idle will write status to serial
 static volatile bool superstatus_requested;      // extended status
 static volatile uint16_t rx_buffer_underruns;    // when the rx serial buffer runs empty
@@ -196,7 +197,10 @@ inline void on_cmd(uint8_t command) {
       st.ref_mode = st.ref_mode_store;
       break;
     case CMD_HOMING:
-      stepper_homing_cycle();
+      homing_active = true;
+      bool homed = stepper_homing_cycle();
+      homing_active = false;
+      if (!homed) { break; }
       clear_vector(st.offset);
       // move head to table offset
       st.target[X_AXIS] = CONFIG_X_ORIGIN_OFFSET;
@@ -390,7 +394,8 @@ inline void protocol_idle() {
   if (status_requested || superstatus_requested) {
     status_requested = false;
     // idle flag
-    if ((!planner_blocks_available() && !serial_data_available()) && !stepper_stop_requested()) {
+    if (!planner_blocks_available() && !serial_data_available() &&
+        !stepper_stop_requested() && !homing_active) {
       serial_write(INFO_IDLE_YES);
       sleep_mode();  // sleep a bit
     }

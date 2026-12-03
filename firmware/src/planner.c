@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <util/delay.h>
 #include <string.h>
+#include <util/atomic.h>
 #include "planner.h"
 #include "stepper.h"
 #include "config.h"
@@ -77,6 +78,7 @@ inline void planner_line(double x, double y, double z, double feed_rate, uint8_t
 
   // idles until there is room in the block buffer
   int next_buffer_head = protocol_get_next_free_buffer( block_buffer_head );
+  if (stepper_stop_requested()) { return; }
 
   // prepare to set up new block
   block_t *block = &block_buffer[block_buffer_head];
@@ -213,6 +215,7 @@ inline static void prime_stationary_block(block_t *block) {
 inline void planner_dwell(double dwell_time, uint8_t nominal_laser_intensity) {
   // idles until there is room in the block buffer
   int next_buffer_head = protocol_get_next_free_buffer( block_buffer_head );
+  if (stepper_stop_requested()) { return; }
 
   // Prepare to set up new block
   block_t *block = &block_buffer[block_buffer_head];
@@ -243,6 +246,7 @@ inline void planner_dwell(double dwell_time, uint8_t nominal_laser_intensity) {
 inline void planner_command(uint8_t type) {
   // wait until there is room in the block buffer
   int next_buffer_head = protocol_get_next_free_buffer( block_buffer_head );
+  if (stepper_stop_requested()) { return; }
 
   // Prepare to set up new block
   block_t *block = &block_buffer[block_buffer_head];
@@ -394,28 +398,33 @@ inline static double max_allowable_speed(double acceleration, double target_velo
 */
 // Calculates accelerate_until and decelerate_after.
 inline static void calculate_trapezoid_for_block(block_t *block, double entry_factor, double exit_factor) {
-  block->initial_rate = ceil(block->nominal_rate * entry_factor);  // (step/min)
-  block->final_rate = ceil(block->nominal_rate * exit_factor);     // (step/min)
+  uint32_t initial_rate = ceil(block->nominal_rate * entry_factor);  // (step/min)
+  uint32_t final_rate = ceil(block->nominal_rate * exit_factor);     // (step/min)
   int32_t acceleration_per_minute = block->rate_delta * ACCELERATION_TICKS_PER_SECOND * 60; // (step/min^2)
   int32_t accelerate_steps =
-    ceil(estimate_acceleration_distance(block->initial_rate, block->nominal_rate, acceleration_per_minute));
+    ceil(estimate_acceleration_distance(initial_rate, block->nominal_rate, acceleration_per_minute));
   int32_t decelerate_steps =
-    floor(estimate_acceleration_distance(block->nominal_rate, block->final_rate, -acceleration_per_minute));
+    floor(estimate_acceleration_distance(block->nominal_rate, final_rate, -acceleration_per_minute));
 
   // Calculate the size of Plateau of Nominal Rate.
   int32_t plateau_steps = block->step_event_count-accelerate_steps-decelerate_steps;
 
   // Handle special case where we don't reach a plateau.
   if (plateau_steps < 0) {
-    accelerate_steps = ceil( intersection_distance( block->initial_rate, block->final_rate,
+    accelerate_steps = ceil( intersection_distance( initial_rate, final_rate,
                              acceleration_per_minute, block->step_event_count ) );
     accelerate_steps = max(accelerate_steps, 0);  // check limits due to numerical round-off
     accelerate_steps = min(accelerate_steps, block->step_event_count);
     plateau_steps = 0;
   }
 
-  block->accelerate_until = accelerate_steps;
-  block->decelerate_after = accelerate_steps+plateau_steps;
+  // the stepper ISR may be executing this block
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    block->initial_rate = initial_rate;
+    block->final_rate = final_rate;
+    block->accelerate_until = accelerate_steps;
+    block->decelerate_after = accelerate_steps+plateau_steps;
+  }
 }
 
 
@@ -466,6 +475,10 @@ inline static void reduce_entry_speed_forward(block_t *previous, block_t *curren
 // All planner computations are performed with doubles (float on Arduinos) to minimize numerical round-
 // off errors. Only when planned values are converted to stepper rate parameters, these are integers.
 inline static void planner_recalculate() {
+  // the stepper ISR moves the tail, and a stop empties the buffer, mid-plan
+  uint8_t tail = block_buffer_tail;
+  if (tail == block_buffer_head) { return; }
+
   //// reverse pass
   // Recalculate entry_speed to be (a) less or equal to vmax_junction and
   // (b) low enough so it can definitely reach the next entry_speed at fixed acceleration.
@@ -473,7 +486,7 @@ inline static void planner_recalculate() {
   block_t *previous = NULL;  // block closer to tail (older)
   block_t *current = NULL;   // block who's entry_speed to be adjusted
   block_t *next = NULL;      // block closer to head (newer)
-  while(block_index != block_buffer_tail) {
+  while(block_index != tail) {
     block_index = prev_block_index( block_index );
     next = current;
     current = previous;
@@ -486,7 +499,7 @@ inline static void planner_recalculate() {
   //// forward pass
   // Recalculate entry_speed to be low enough it can definitely
   // be reached from previous entry_speed at fixed acceleration.
-  block_index = block_buffer_tail;
+  block_index = tail;
   previous = NULL;  // block closer to tail (older)
   current = NULL;   // block who's entry_speed to be adjusted
   next = NULL;      // block closer to head (newer)
@@ -508,7 +521,7 @@ inline static void planner_recalculate() {
   // entry_speed with the one and only acceleration from our settings and (b) have junction
   // speeds that do not exceed our limits for given direction change.
   // Now we only need to calculate the actual accelerate_until and decelerate_after values.
-  block_index = block_buffer_tail;
+  block_index = tail;
   current = NULL;
   next = NULL;
   while(block_index != block_buffer_head) {
@@ -525,17 +538,9 @@ inline static void planner_recalculate() {
     block_index = next_block_index( block_index );
   }
 
-  // Recalculate last (newest) block with zero exit speed, unless it is a raster line.
-  // The lead-out line is usually still streaming in while the raster line
-  // executes, so the raster line is first planned without a deceleration and
-  // picks one up when the lead-out line is read in and the buffer recalculated.
-  if (next->type == TYPE_RASTER_LINE){
-    calculate_trapezoid_for_block( next,
-      next->entry_speed/next->nominal_speed, next->nominal_speed/next->nominal_speed );
-      next->recalculate_flag = false;
-  } else {
-    calculate_trapezoid_for_block( next,
-      next->entry_speed/next->nominal_speed, ZERO_SPEED/next->nominal_speed );
-      next->recalculate_flag = false;
-  }
+  // The newest block must be able to stop. Raster lines too, since their
+  // lead-out is only read after the pixel data.
+  calculate_trapezoid_for_block( next,
+    next->entry_speed/next->nominal_speed, ZERO_SPEED/next->nominal_speed );
+  next->recalculate_flag = false;
 }

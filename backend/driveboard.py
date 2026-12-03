@@ -2964,14 +2964,17 @@ def _image_time(def_, pass_, seekrate, feedrate_):
             if span is None:
                 continue  # a blank row engraves nothing, dispatch skips it
             lo, hi = span
-        # the head runs lead-in, engraving and lead-out as one move, coming to
-        # rest at each end of the line
-        travel = min(pos[0] + hi * pxsize_x + leadin, x_max) - max(
-            pos[0] + lo * pxsize_x - leadin, x_min
-        )
+        start, end = pos[0] + lo * pxsize_x, pos[0] + hi * pxsize_x
+        left, right = max(start - leadin, x_min), min(end + leadin, x_max)
+        travel = right - left
         if travel <= 0.0:
             continue
-        total += pathoptimizer.trapezoid_time(travel, vmax, pathoptimizer.ACCEL, 0.0, 0.0)
+        # the lead-out is only read after the pixels, so each line stops at the image edge
+        reverse = raster_mode == "Reverse" or (engraves_both_ways and li % 2)
+        leadout = (start - left) if reverse else (right - end)
+        for length in (travel - leadout, leadout):
+            if length > 0.0:
+                total += pathoptimizer.trapezoid_time(length, vmax, pathoptimizer.ACCEL, 0.0, 0.0)
         if not engraves_both_ways:
             total += pathoptimizer.stop_seek_time(travel, seekrate)  # flyback
     return total

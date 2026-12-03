@@ -14,16 +14,26 @@
  * Usage:
  *   simavr_runner <firmware.elf> [--portc=B,B] [--portd=B,B]
  *                 [--send=N,N,...] [--idle-cycles=N] [--run-cycles=N]
- *                 [--watch-symbol=NAME]
+ *                 [--watch-symbol=NAME] [--empty-buffer-on=FUNC,NTH,DELAY]
+ *                 [--null-arg-watch=FUNC] [--pause-before=INDEX,CYCLES]
  *
  * --watch-symbol samples an SRAM symbol (e.g. pwm_duty) every cycle and reports
  * the maximum and final value seen, so internal safety state (like the laser
  * duty being forced to 0) can be asserted.
  *
+ * --empty-buffer-on empties the planner's block buffer (tail = head, what a stop
+ * does from the stepper ISR) DELAY instructions into the NTH call of FUNC, to
+ * land a stop at an exact point of the planner. --null-arg-watch counts calls
+ * of FUNC whose first (pointer) argument is NULL. --pause-before holds the
+ * line silent for CYCLES before sending byte INDEX of --send.
+ *
  * Output (stdout):
  *   OUT: <decimal bytes the firmware transmitted, space separated>
  *   HELLO=<0|1>
  *   SYM <name> max=<n> final=<n>   (only if --watch-symbol given)
+ *   REGS DDRC=<n> DDRD=<n> PORTD=<n> NULLCALLS=<n> EMPTIED=<0|1>
+ *   STEPS=<n> SPEEDUP=<n> RESTART=<n>   (only if --count-portb given, see
+ *   step_max_speedup and step_min_restart)
  *
  * Built and driven by backend/tests/firmware_sim.py; needs libsimavr-dev.
  */
@@ -38,6 +48,7 @@
 #include "sim_irq.h"
 
 #define INFO_HELLO 0x7E /* '~' emitted by serial_init() on boot */
+#define HELLO_SETTLE_CYCLES 20000 /* 1.25 ms before the first byte is sent */
 #define CAP_MAX 65536
 #define RX_GAP_CYCLES 4000 /* > one UART byte time at 57600 baud, 16 MHz */
 #define MAX_SEND 256
@@ -49,6 +60,13 @@ static int got_hello = 0;
 
 static long step_edges = 0; /* rising edges on the watched step pin */
 static int step_last = 0;
+static avr_t *g_avr = NULL;
+/* Largest step-to-step speed-up x100, skipping starts from rest */
+#define RAMP_GAP_CYCLES 60000
+static uint64_t step_prev_cycle = 0, step_prev_interval = 0;
+static long step_max_speedup = 0;
+/* Shortest step interval straight after a standstill */
+static uint64_t step_min_restart = 0;
 
 static void uart_tx_hook(struct avr_irq_t *irq, uint32_t value, void *param) {
     uint8_t byte = value & 0xff;
@@ -60,8 +78,21 @@ static void uart_tx_hook(struct avr_irq_t *irq, uint32_t value, void *param) {
 
 static void step_pin_hook(struct avr_irq_t *irq, uint32_t value, void *param) {
     int lvl = value & 1;
-    if (lvl && !step_last)
+    if (lvl && !step_last) {
         step_edges++;
+        uint64_t now = g_avr->cycle;
+        uint64_t interval = step_prev_cycle ? now - step_prev_cycle : 0;
+        if (interval && step_prev_interval && step_prev_interval < RAMP_GAP_CYCLES) {
+            long speedup = (long)(100 * step_prev_interval / interval);
+            if (speedup > step_max_speedup)
+                step_max_speedup = speedup;
+        }
+        if (interval && step_prev_interval >= RAMP_GAP_CYCLES &&
+            (!step_min_restart || interval < step_min_restart))
+            step_min_restart = interval;
+        step_prev_cycle = now;
+        step_prev_interval = interval;
+    }
     step_last = lvl;
 }
 
@@ -117,6 +148,10 @@ int main(int argc, char **argv) {
     char watch_pin_port = 0;  /* watch the level of this output pin, e.g. D,4 */
     int watch_size_opt = 0;   /* byte width of the watched symbol, default 1 */
     int watch_pin_bit = -1;
+    const char *empty_func = NULL; /* --empty-buffer-on */
+    long empty_nth = 1, empty_delay = 0;
+    const char *null_func = NULL; /* --null-arg-watch */
+    long pause_index = -1, pause_cycles = 0; /* --pause-before */
 
     for (int i = 2; i < argc; i++) {
         const char *v;
@@ -138,6 +173,29 @@ int main(int argc, char **argv) {
             count_portb_bit = (int)strtol(v, NULL, 10);
         else if ((v = opt_val(argv[i], "--portc-delay=")))
             portc_delay = strtol(v, NULL, 10);
+        else if ((v = opt_val(argv[i], "--empty-buffer-on="))) {
+            static char name[64];
+            const char *c = strchr(v, ',');
+            size_t n = c ? (size_t)(c - v) : strlen(v);
+            if (n >= sizeof(name))
+                n = sizeof(name) - 1;
+            memcpy(name, v, n);
+            name[n] = 0;
+            empty_func = name;
+            if (c) {
+                empty_nth = strtol(c + 1, (char **)&c, 10);
+                if (*c == ',')
+                    empty_delay = strtol(c + 1, NULL, 10);
+            }
+        }
+        else if ((v = opt_val(argv[i], "--pause-before="))) {
+            char *c;
+            pause_index = strtol(v, &c, 10);
+            if (*c == ',')
+                pause_cycles = strtol(c + 1, NULL, 10);
+        }
+        else if ((v = opt_val(argv[i], "--null-arg-watch=")))
+            null_func = v;
         else if ((v = opt_val(argv[i], "--watch-pin="))) {
             /* form: <port letter>,<bit> e.g. D,4 */
             watch_pin_port = v[0];
@@ -162,6 +220,7 @@ int main(int argc, char **argv) {
         return 2;
     }
     avr_init(avr);
+    g_avr = avr;
     avr->frequency = 16000000;
     avr_load_firmware(avr, &f);
 
@@ -204,6 +263,27 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* a missing symbol is an error, so an inlined probe fails loudly */
+    long empty_pc = -1, null_pc = -1;
+    int head_addr = -1, tail_addr = -1;
+    for (uint32_t s = 0; s < f.symbolcount; s++) {
+        const char *nm = f.symbol[s]->symbol;
+        if (empty_func && strcmp(nm, empty_func) == 0)
+            empty_pc = f.symbol[s]->addr;
+        if (null_func && strcmp(nm, null_func) == 0)
+            null_pc = f.symbol[s]->addr;
+        if (strcmp(nm, "block_buffer_head") == 0)
+            head_addr = f.symbol[s]->addr & 0xffff;
+        if (strcmp(nm, "block_buffer_tail") == 0)
+            tail_addr = f.symbol[s]->addr & 0xffff;
+    }
+    if ((empty_func && (empty_pc < 0 || head_addr < 0 || tail_addr < 0)) || (null_func && null_pc < 0)) {
+        fprintf(stderr, "ERROR: planner probe symbol not found\n");
+        return 2;
+    }
+    long empty_calls = 0, empty_at = -1, null_calls = 0;
+    int emptied = 0;
+
     int portd_applied = 0;
     int portc_applied = 0;
     int send_idx = 0;
@@ -216,6 +296,15 @@ int main(int argc, char **argv) {
             fprintf(stderr, "ERROR: cpu stopped (state %d)\n", state);
             break;
         }
+        if (empty_pc >= 0 && (long)avr->pc == empty_pc && ++empty_calls == empty_nth)
+            empty_at = i + empty_delay;
+        if (empty_at >= 0 && !emptied && i >= empty_at) {
+            avr->data[tail_addr] = avr->data[head_addr];
+            emptied = 1;
+        }
+        /* avr-gcc passes the first pointer argument in r24:r25 */
+        if (null_pc >= 0 && (long)avr->pc == null_pc && avr->data[24] == 0 && avr->data[25] == 0)
+            null_calls++;
         if (watch_addr >= 0) {
             long v = 0;
             for (int b = 0; b < watch_width; b++)
@@ -228,7 +317,9 @@ int main(int argc, char **argv) {
             continue;
         if (hello_cycle < 0) {
             hello_cycle = i;
-            next_send_cycle = i + idle_cycles;
+            /* simavr fires the watchdog once just after boot, a real host
+             * answers the hello milliseconds later anyway */
+            next_send_cycle = i + HELLO_SETTLE_CYCLES + idle_cycles;
         }
         /* PORTD (door/chiller) pins applied right after boot. */
         if (!portd_applied) {
@@ -249,7 +340,7 @@ int main(int argc, char **argv) {
         if (send_idx < n_send && i >= next_send_cycle) {
             avr_raise_irq(uart_rx, send_bytes[send_idx] & 0xff);
             send_idx++;
-            next_send_cycle = i + RX_GAP_CYCLES;
+            next_send_cycle = i + RX_GAP_CYCLES + (send_idx == pause_index ? pause_cycles : 0);
         }
     }
 
@@ -261,9 +352,13 @@ int main(int argc, char **argv) {
     if (watch_name)
         printf("SYM %s max=%ld final=%ld\n", watch_name, watch_max, watch_final);
     if (count_portb_bit >= 0)
-        printf("STEPS=%ld\n", step_edges);
+        printf("STEPS=%ld\nSPEEDUP=%ld\nRESTART=%llu\n", step_edges, step_max_speedup,
+               (unsigned long long)step_min_restart);
     if (watch_pin_bit >= 0)
         printf("PIN %c%d everhigh=%d final=%d\n", watch_pin_port, watch_pin_bit,
                pin_ever_high, pin_final);
+    /* data-space addresses of DDRC, DDRD and PORTD on the atmega328p */
+    printf("REGS DDRC=%d DDRD=%d PORTD=%d NULLCALLS=%ld EMPTIED=%d\n", avr->data[0x27],
+           avr->data[0x2a], avr->data[0x2b], null_calls, emptied);
     return 0;
 }

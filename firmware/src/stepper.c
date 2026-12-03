@@ -85,6 +85,8 @@ static uint32_t cycles_per_step_event;        // The number of machine cycles be
 static uint32_t acceleration_tick_counter;    // The cycles since last acceleration_tick.
                                               // Used to generate ticks at a steady pace without allocating a separate timer.
 static uint32_t adjusted_rate;                // The current rate of step_events according to the speed profile
+static bool rate_carries = false;             // last block ended below its planned exit
+static uint32_t carried_final_rate;
 static volatile bool processing_flag;         // indicates if blocks are being processed
 static volatile bool stop_requested;          // when set to true stepper interrupt will go idle on next entry
 static volatile uint8_t stop_status;          // yields the reason for a stop request
@@ -107,9 +109,9 @@ static void adjust_speed( uint32_t steps_per_minute );
 static void adjust_beam_dynamics( uint32_t steps_per_minute );
 static uint32_t config_step_timer(uint32_t cycles);
 static void homing_delimit();
-static void homing_move(double xfar, double yfar, double zfar,
+static bool homing_move(double xfar, double yfar, double zfar,
                         double xback, double yback, double zback,
-                        double feedrate);
+                        double feedrate, uint8_t home_switch);
 
 
 // Initialize and start the stepper motor subsystem
@@ -171,6 +173,7 @@ void stepper_stop_processing() {
   // abandoning one part way would carry the remaining count into the next
   // dwell, which would then burn for the wrong time at the wrong tick rate.
   dwell_counter = 0;
+  rate_carries = false;  // the head is at rest
   // Disable stepper driver interrupt
   TIMSK1 &= ~(1<<OCIE1A);
   control_laser_intensity(0);
@@ -181,8 +184,14 @@ bool stepper_processing() {
   return processing_flag;
 }
 
+// homing's back-off resume would otherwise clear a stop landing on a limit hit
+static volatile bool stop_beyond_limits = false;
+
 // stop event handling
 void stepper_request_stop(uint8_t status) {
+  if (status < STOPERROR_LIMIT_HIT_X1 || status > STOPERROR_LIMIT_HIT_Z2) {
+    stop_beyond_limits = true;
+  }
   if (!stop_requested) {  // prevent retriggering
     stop_status = status;
     stop_requested = true;
@@ -205,6 +214,7 @@ bool stepper_stop_requested() {
 }
 
 void stepper_stop_resume() {
+  stop_beyond_limits = false;
   stop_status = STOPERROR_OK;
   stop_requested = false;
   paused = false;  // a full resume also clears a pause
@@ -406,8 +416,19 @@ ISR(TIMER1_COMPA_vect) {
       return;
     }
     if (current_block->type == TYPE_LINE || current_block->type == TYPE_RASTER_LINE) {
-      // starting on new line block
-      adjusted_rate = current_block->initial_rate;
+      // A late re-plan can leave the last block short of its planned exit. Rates
+      // count steps of each block's dominant axis, so the shortfall carries as a ratio.
+      bool resuming = (resume_state == 1);
+      if (resuming) {
+        resume_rate_target = current_block->initial_rate;
+        adjusted_rate = 0;
+      } else if (rate_carries) {
+        adjusted_rate = (uint32_t)((float)current_block->initial_rate *
+                                   adjusted_rate / carried_final_rate);
+      } else {
+        adjusted_rate = current_block->initial_rate;
+      }
+      rate_carries = false;
       acceleration_tick_counter = CYCLES_PER_ACCELERATION_TICK/2; // start halfway, midpoint rule.
       if (current_block->type == TYPE_RASTER_LINE) {
         // reset before the beam dynamics call below reads them
@@ -419,7 +440,9 @@ ISR(TIMER1_COMPA_vect) {
       counter_y = counter_x;
       counter_z = counter_x;
       step_events_completed = 0;
-      resume_state = 0;  // new block starts at initial_rate, no resume ramp
+      resume_state = resuming ? 2 : 0;
+    } else {
+      rate_carries = false;  // commands and dwells stand still
     }
   }
 
@@ -472,19 +495,22 @@ ISR(TIMER1_COMPA_vect) {
       if (step_events_completed < current_block->step_event_count) {  // block not finished
 
         if (resume_state == 1) {
-          // resuming from a pause: drop to the block's start rate, then ramp
-          // back up to the pre-pause rate rather than jumping there directly
+          // the pause froze the head in place
           resume_rate_target = adjusted_rate;
-          adjusted_rate = current_block->initial_rate;
-          if (adjusted_rate > resume_rate_target) {
-            adjusted_rate = resume_rate_target;
-          }
+          adjusted_rate = 0;
           acceleration_tick_counter = CYCLES_PER_ACCELERATION_TICK/2;
           adjust_laser_speed_beam_dynamics( adjusted_rate );
           resume_state = 2;
         } else if (resume_state == 2) {
           // ramping back up to the pre-pause rate
           if ( acceleration_tick() ) {
+            if (step_events_completed >= current_block->decelerate_after) {
+              // no faster than it can still stop from by the block end
+              float steps_left = current_block->step_event_count - step_events_completed;
+              float stoppable = sqrt((float)current_block->final_rate*current_block->final_rate
+                + 2.0*60.0*ACCELERATION_TICKS_PER_SECOND*current_block->rate_delta*steps_left);
+              if (resume_rate_target > stoppable) { resume_rate_target = stoppable; }
+            }
             adjusted_rate += current_block->rate_delta;
             if (adjusted_rate >= resume_rate_target) {
               adjusted_rate = resume_rate_target;
@@ -512,13 +538,21 @@ ISR(TIMER1_COMPA_vect) {
         // decelerating
         } else if (step_events_completed >= current_block->decelerate_after) {
           if ( acceleration_tick() ) {  // scheduled speed change
-            if (adjusted_rate > current_block->rate_delta) {
-              adjusted_rate -= current_block->rate_delta;
+            if (adjusted_rate < current_block->final_rate) {
+              // exit raised mid-slowdown, ramp up to it
+              adjusted_rate += current_block->rate_delta;
+              if (adjusted_rate > current_block->final_rate) {
+                adjusted_rate = current_block->final_rate;
+              }
             } else {
-              adjusted_rate = 0; // unsigned
-            }
-            if (adjusted_rate < current_block->final_rate) {  // overshot
-              adjusted_rate = current_block->final_rate;
+              if (adjusted_rate > current_block->rate_delta) {
+                adjusted_rate -= current_block->rate_delta;
+              } else {
+                adjusted_rate = 0; // unsigned
+              }
+              if (adjusted_rate < current_block->final_rate) {  // overshot
+                adjusted_rate = current_block->final_rate;
+              }
             }
             adjust_laser_speed_beam_dynamics( adjusted_rate );
           }
@@ -526,12 +560,22 @@ ISR(TIMER1_COMPA_vect) {
         // cruising
         } else {
           // No accelerations. Make sure we cruise exactly at the nominal rate.
-          if (adjusted_rate != current_block->nominal_rate) {
-            adjusted_rate = current_block->nominal_rate;
-            adjust_laser_speed_beam_dynamics( adjusted_rate );
-          }
-          if (current_block->type != TYPE_RASTER_LINE) {
-            control_laser_intensity(current_block->nominal_laser_intensity);
+          if (adjusted_rate < current_block->nominal_rate) {
+            if ( acceleration_tick() ) {
+              adjusted_rate += current_block->rate_delta;
+              if (adjusted_rate > current_block->nominal_rate) {
+                adjusted_rate = current_block->nominal_rate;
+              }
+              adjust_laser_speed_beam_dynamics( adjusted_rate );
+            }
+          } else {
+            if (adjusted_rate != current_block->nominal_rate) {
+              adjusted_rate = current_block->nominal_rate;
+              adjust_laser_speed_beam_dynamics( adjusted_rate );
+            }
+            if (current_block->type != TYPE_RASTER_LINE) {
+              control_laser_intensity(current_block->nominal_laser_intensity);
+            }
           }
         }
 
@@ -563,6 +607,10 @@ ISR(TIMER1_COMPA_vect) {
           control_laser_intensity(0);  // beam dark for the lead-out
           // make sure all raster data is consumed
           serial_consume_data();
+        }
+        if (adjusted_rate < current_block->final_rate) {
+          rate_carries = true;
+          carried_final_rate = current_block->final_rate;
         }
         current_block = NULL;
         planner_discard_current_block();
@@ -711,11 +759,12 @@ inline void adjust_beam_dynamics( uint32_t steps_per_minute ) {
 }
 
 
-inline void homing_move(double xfar, double yfar, double zfar,
+inline bool homing_move(double xfar, double yfar, double zfar,
                         double xback, double yback, double zback,
-                        double feedrate) {
+                        double feedrate, uint8_t home_switch) {
   // wait until planner buffer empty and executed
   while(stepper_processing()) { protocol_idle(); }
+  if (stepper_stop_requested()) { return false; }
   // reset, relative moves
   planner_set_position(0.0, 0.0, 0.0);
   clear_vector(stepper_position);
@@ -723,16 +772,27 @@ inline void homing_move(double xfar, double yfar, double zfar,
   planner_line(xfar, yfar, zfar, feedrate, 0, 0.0);
   // wait for limit hit
   while(stepper_processing()) { protocol_idle(); }
+  // a host stop, the watchdog or the far switch must not become home
+  if (stepper_stop_status() != home_switch) {
+    stepper_request_stop(STOPERROR_INVALID_COMMAND);
+    return false;
+  }
   // reset, relative moves
   planner_set_position(0.0, 0.0, 0.0);
   clear_vector(stepper_position);
-  // backoff move with limits disabled
-  stepper_stop_resume();
+  // backoff move with limits disabled. Its resume would clear a stop landing on the hit.
+  bool interrupted;
+  ATOMIC_BLOCK(ATOMIC_RESTORESTATE) {
+    interrupted = stop_beyond_limits;
+    if (!interrupted) { stepper_stop_resume(); }
+  }
+  if (interrupted) { return false; }
   disable_limits = true;
   planner_line(xback, yback, zback, feedrate, 0, 0.0);
   // wait for move to finish
   while(stepper_processing()) { protocol_idle(); }
   disable_limits = false;
+  return !stepper_stop_requested();
 }
 
 
@@ -770,25 +830,31 @@ inline void homing_delimit() {
 }
 
 
-inline void stepper_homing_cycle() {
-  // homing direction
+inline bool stepper_homing_cycle() {
+  // homing direction, and the switch it ends on
   #if (CONFIG_INVERT_X_HOMING == 1)
     double xdir = -1.0;
+    uint8_t xhome = STOPERROR_LIMIT_HIT_X2;
   #else
     double xdir = 1.0;
+    uint8_t xhome = STOPERROR_LIMIT_HIT_X1;
   #endif
 
   #if (CONFIG_INVERT_Y_HOMING == 1)
     double ydir = -1.0;
+    uint8_t yhome = STOPERROR_LIMIT_HIT_Y2;
   #else
     double ydir = 1.0;
+    uint8_t yhome = STOPERROR_LIMIT_HIT_Y1;
   #endif
 
   #ifdef ENABLE_3AXES
     #if (CONFIG_INVERT_Z_HOMING == 1)
       double zdir = -1.0;
+      uint8_t zhome = STOPERROR_LIMIT_HIT_Z2;
     #else
       double zdir = 1.0;
+      uint8_t zhome = STOPERROR_LIMIT_HIT_Z1;
     #endif
   #endif
 
@@ -798,16 +864,17 @@ inline void stepper_homing_cycle() {
   // execute homing moves
   #ifdef ENABLE_3AXES
     // z-axis, first for save retract
-    homing_move(0.0, 0.0, -999999*zdir, 0.0, 0.0, 10.0*zdir, 0.4*CONFIG_SEEKRATE);
-    homing_move(0.0, 0.0, -999999*zdir, 0.0, 0.0, 4.0*zdir, 0.1*CONFIG_SEEKRATE);
+    if (!homing_move(0.0, 0.0, -999999*zdir, 0.0, 0.0, 10.0*zdir, 0.4*CONFIG_SEEKRATE, zhome)) { return false; }
+    if (!homing_move(0.0, 0.0, -999999*zdir, 0.0, 0.0, 4.0*zdir, 0.1*CONFIG_SEEKRATE, zhome)) { return false; }
   #endif
   // x-axis
-  homing_move(-999999*xdir, 0.0, 0.0, 10.0*xdir, 0.0, 0.0, 0.4*CONFIG_SEEKRATE);
-  homing_move(-999999*xdir, 0.0, 0.0, 4.0*xdir, 0.0, 0.0, 0.1*CONFIG_SEEKRATE);
+  if (!homing_move(-999999*xdir, 0.0, 0.0, 10.0*xdir, 0.0, 0.0, 0.4*CONFIG_SEEKRATE, xhome)) { return false; }
+  if (!homing_move(-999999*xdir, 0.0, 0.0, 4.0*xdir, 0.0, 0.0, 0.1*CONFIG_SEEKRATE, xhome)) { return false; }
   // y-axis
-  homing_move(0.0, -999999*ydir, 0.0, 0.0, 10.0*ydir, 0.0, 0.4*CONFIG_SEEKRATE);
-  homing_move(0.0, -999999*ydir, 0.0, 0.0, 4.0*ydir, 0.0, 0.1*CONFIG_SEEKRATE);
+  if (!homing_move(0.0, -999999*ydir, 0.0, 0.0, 10.0*ydir, 0.0, 0.4*CONFIG_SEEKRATE, yhome)) { return false; }
+  if (!homing_move(0.0, -999999*ydir, 0.0, 0.0, 4.0*ydir, 0.0, 0.1*CONFIG_SEEKRATE, yhome)) { return false; }
 
   planner_set_position(0.0, 0.0, 0.0);
   clear_vector(stepper_position);
+  return true;
 }
