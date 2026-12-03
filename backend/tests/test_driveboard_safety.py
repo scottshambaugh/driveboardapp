@@ -149,6 +149,28 @@ def test_serial_write_resume_resets_status(loop):
     assert loop.request_resume is False
 
 
+def test_resume_waits_for_the_controller_to_report_the_stop(loop):
+    # a resume in the same write could clear the stop before the buffer empties
+    loop.device = FakeDevice()
+    driveboard.stop()
+    driveboard.unstop()
+    loop._serial_write()
+    assert ord(driveboard.CMD_STOP) in loop.device.written
+    assert ord(driveboard.CMD_RESUME) not in loop.device.written
+    assert loop.request_resume is True
+    # a frame that does not report it yet keeps the resume back
+    feed(loop, driveboard.STATUS_END.encode("latin-1"))
+    loop.device = FakeDevice()
+    loop._serial_write()
+    assert ord(driveboard.CMD_RESUME) not in loop.device.written
+    # the frame reporting the stop releases it
+    feed(loop, (driveboard.ERROR_SERIAL_STOP_REQUEST + driveboard.STATUS_END).encode("latin-1"))
+    loop.device = FakeDevice()
+    loop._serial_write()
+    assert ord(driveboard.CMD_RESUME) in loop.device.written
+    assert loop.request_resume is False
+
+
 def test_stop_overrides_pause(loop):
     # A stop while paused must win: it clears the pause, purges the queued job,
     # and requests the stop. (stop() is the host side of "stop overrides pause".)
@@ -2332,11 +2354,21 @@ def test_job_dispatches_to_laser(loop, monkeypatch):
 
 
 def test_job_dispatches_to_mill(loop, monkeypatch):
+    monkeypatch.setitem(driveboard.conf, "mill_mode", True)
     seen = {}
     monkeypatch.setattr(driveboard, "job_laser", lambda j: seen.setdefault("laser", j))
     monkeypatch.setattr(driveboard, "job_mill", lambda j: seen.setdefault("mill", j))
     driveboard.job({"head": {"kind": "mill"}, "defs": [], "items": [], "passes": []})
     assert "mill" in seen and "laser" not in seen
+
+
+def test_mill_job_is_refused_on_a_laser(loop, monkeypatch):
+    # mill rapids leave the output, here the beam, on
+    monkeypatch.setitem(driveboard.conf, "mill_mode", False)
+    monkeypatch.setattr(driveboard, "job_mill", lambda j: pytest.fail("mill job dispatched"))
+    with pytest.raises(ValueError, match="mill"):
+        driveboard.job({"head": {"kind": "mill"}, "defs": [{"data": [["G0", [1.0, 1.0, 0.0]]]}]})
+    assert loop.tx_buffer == bytearray()
 
 
 def test_job_without_head_is_noop(loop, monkeypatch):
@@ -2347,7 +2379,8 @@ def test_job_without_head_is_noop(loop, monkeypatch):
     assert seen == {}
 
 
-def test_mill_job_rejects_off_bed_target(loop):
+def test_mill_job_rejects_off_bed_target(loop, monkeypatch):
+    monkeypatch.setitem(driveboard.conf, "mill_mode", True)
     # job_mill validates G0/G1 targets against the work area, like job_laser.
     way_out = conf_workspace_x() + 10_000
     mill_job = {
@@ -2360,7 +2393,8 @@ def test_mill_job_rejects_off_bed_target(loop):
     assert ord(driveboard.CMD_LINE) not in loop.tx_buffer
 
 
-def test_mill_job_rejects_off_bed_z(loop):
+def test_mill_job_rejects_off_bed_z(loop, monkeypatch):
+    monkeypatch.setitem(driveboard.conf, "mill_mode", True)
     # Z is bounded too (workspace[2]); a z move beyond it is rejected.
     way_down = conf_workspace_z() + 10_000
     mill_job = {
@@ -2371,7 +2405,8 @@ def test_mill_job_rejects_off_bed_z(loop):
         driveboard.job(mill_job)
 
 
-def test_mill_job_in_bounds_runs(loop):
+def test_mill_job_in_bounds_runs(loop, monkeypatch):
+    monkeypatch.setitem(driveboard.conf, "mill_mode", True)
     # An in-bounds mill job validates and queues moves (z=0 is within [0, wz]).
     mill_job = {
         "head": {"kind": "mill"},
@@ -2420,6 +2455,36 @@ def _idle(loop):
     loop._status["stops"] = {}
     loop.tx_buffer = bytearray()
     loop._paused = False
+
+
+def test_watchdog_stall_does_not_resume_over_an_unconfirmed_stop(loop):
+    # the stale idle frame would read as a watchdog stop to clear
+    loop.device = FakeDevice()
+    _idle(loop)
+    driveboard.stop()
+    loop._serial_write()
+    loop.device = FakeDevice()
+    _stall(loop)
+    loop._serial_write()
+    assert ord(driveboard.CMD_RESUME) not in loop.device.written
+    assert loop.request_watchdog_resume is False
+
+
+def test_commands_wait_for_the_stop_to_be_confirmed(loop):
+    # a stopped controller drops commands sent ahead of the resume
+    loop.device = FakeDevice()
+    driveboard.stop()
+    loop._serial_write()
+    driveboard.homing()
+    loop.device = FakeDevice()
+    loop._serial_write()
+    assert ord(driveboard.CMD_HOMING) not in loop.device.written
+    assert ord(driveboard.CMD_RESUME) not in loop.device.written
+    feed(loop, (driveboard.ERROR_SERIAL_STOP_REQUEST + driveboard.STATUS_END).encode("latin-1"))
+    loop.device = FakeDevice()
+    loop._serial_write()
+    sent = bytes(loop.device.written)
+    assert sent.index(ord(driveboard.CMD_RESUME)) < sent.index(ord(driveboard.CMD_HOMING))
 
 
 def test_watchdog_stall_resumes_when_idle(loop):
@@ -3160,3 +3225,780 @@ def test_manual_operation_keeps_pulse_out_of_positioning_move(loop):
     assert not mover.is_alive() and not pulser.is_alive()
     assert ord(driveboard.CMD_LINE) in loop.tx_buffer
     assert ord(driveboard.CMD_DWELL) not in loop.tx_buffer
+
+
+# ---------------------------------------------------------------------------
+# Helpers: frames arrive on the device that records what the loop writes
+# ---------------------------------------------------------------------------
+
+
+def _rx(loop, *parts):
+    """Deliver bytes to the loop's parser, keeping its device's write log."""
+    if not isinstance(loop.device, FakeDevice):
+        loop.device = FakeDevice()
+    loop.device._rx.extend("".join(parts).encode("latin-1"))
+    while loop.device._rx:
+        loop._serial_read()
+
+
+def _running_job(loop, size=64):
+    loop.tx_buffer = bytearray(b"B" * size)
+    loop.tx_pos = 0
+    loop.job_size = size
+    loop.job_active = True
+    loop._status["ready"] = False
+
+
+class TimeoutDevice(FakeDevice):
+    """Times out on every write longer than `max_ok` bytes, after sending
+    the first `partial` of them, as pyserial can."""
+
+    def __init__(self, max_ok=0, partial=0, short=False):
+        super().__init__()
+        self.max_ok = max_ok
+        self.partial = partial
+        self.short = short
+
+    def write(self, data):
+        data = bytes(data)
+        if len(data) <= self.max_ok:
+            return super().write(data)
+        self.written.extend(data[: self.partial])
+        if self.short:
+            return self.partial
+        raise driveboard.serial.SerialTimeoutException("write timeout")
+
+
+# ---------------------------------------------------------------------------
+# Controller reset mid-session: a hello after connect means it rebooted
+# ---------------------------------------------------------------------------
+
+
+def _past_grace(loop):
+    loop.started_at = time.time() - 60
+
+
+def test_hello_mid_session_abandons_the_job(loop):
+    _past_grace(loop)
+    _running_job(loop)
+    loop.tx_pos = 16
+    loop.firmbuf_used = 128
+    _rx(loop, driveboard.INFO_HELLO)
+    assert loop.tx_buffer == bytearray()
+    assert loop.tx_pos == 0 and loop.job_size == 0
+    assert loop.job_active is False
+    assert loop.firmbuf_used == 0, "a rebooted controller holds nothing"
+    assert loop.discard_writes is True, "a running dispatch must not refill it"
+    assert loop.request_stop is True
+
+
+def test_hello_mid_session_puts_the_fresh_board_in_stop_mode(loop):
+    _past_grace(loop)
+    loop.request_resume = True  # a resume in flight must not undo the stop
+    loop.request_unpause = True
+    _rx(loop, driveboard.INFO_HELLO)
+    loop.request_status = 0
+    loop._serial_write()
+    written = bytes(loop.device.written)
+    assert ord(driveboard.CMD_STOP) in written
+    assert ord(driveboard.CMD_RESUME) not in written
+    assert ord(driveboard.CMD_UNPAUSE) not in written
+
+
+def test_hello_mid_session_clears_homed(loop):
+    _past_grace(loop)
+    assert loop.homed is True
+    _rx(loop, driveboard.INFO_HELLO)
+    assert loop.homed is False
+
+
+def test_hello_mid_session_raises_a_reset_stop_that_outlasts_frames(loop):
+    _past_grace(loop)
+    _rx(loop, driveboard.INFO_HELLO)
+    assert loop._status["stops"].get("reset") is True
+    for _ in range(3):
+        _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+        assert loop._status["stops"].get("reset") is True
+
+
+def test_reset_stop_lifts_on_unstop(loop):
+    _past_grace(loop)
+    _rx(loop, driveboard.INFO_HELLO)
+    driveboard.unstop()
+    _rx(loop, driveboard.STATUS_END)
+    assert "reset" not in loop._status["stops"]
+
+
+def test_reset_stop_lifts_on_homing(loop):
+    _past_grace(loop)
+    _rx(loop, driveboard.INFO_HELLO)
+    driveboard.homing()
+    assert ord(driveboard.CMD_HOMING) in loop.tx_buffer, "homing must still go out"
+    _rx(loop, driveboard.STATUS_END)
+    assert "reset" not in loop._status["stops"]
+
+
+def test_reset_refuses_a_job_until_cleared(loop):
+    _past_grace(loop)
+    _rx(loop, driveboard.INFO_HELLO)
+    with pytest.raises(ValueError, match="reset"):
+        driveboard.job(_good_job())
+    assert loop.tx_buffer == bytearray()
+
+
+def test_reset_stops_a_dispatch_from_writing_on(loop):
+    _past_grace(loop)
+    _rx(loop, driveboard.INFO_HELLO)
+    loop.send_command(driveboard.CMD_LINE)
+    loop.send_param(driveboard.PARAM_TARGET_X, 10.0)
+    assert loop.tx_buffer == bytearray()
+
+
+def test_reset_stops_the_stall_resync_streaming_into_the_new_board(loop):
+    # the stall resync would otherwise zero the tally and stream the rest
+    _past_grace(loop)
+    _running_job(loop, size=256)
+    loop.firmbuf_used = loop.FIRMBUF_SIZE
+    loop.last_tx_progress = time.time() - 10
+    loop.last_firmware_idle = time.time() - 5
+    _rx(loop, driveboard.INFO_HELLO)
+    for _ in range(3):
+        loop._serial_write()
+    assert ord("B") not in loop.device.written
+
+
+def test_hello_just_after_connect_is_not_a_reset(loop):
+    # Opening the port and toggling DTR can reset the board twice.
+    loop.started_at = time.time()
+    loop.firmbuf_used = 32
+    _rx(loop, driveboard.INFO_HELLO)
+    assert loop.request_stop is False
+    assert "reset" not in loop._status["stops"]
+    assert loop.firmbuf_used == 0
+    assert loop.homed is False
+
+
+def test_hello_is_not_reported_as_an_invalid_marker(loop, capsys):
+    _past_grace(loop)
+    _rx(loop, driveboard.INFO_HELLO)
+    assert "invalid marker" not in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------------------
+# Controller silence: an unanswered status request drops the connection
+# ---------------------------------------------------------------------------
+
+
+def test_status_request_starts_the_silence_clock(loop):
+    loop.device = FakeDevice()
+    loop.request_status = 1
+    loop._serial_write()
+    first = loop.awaiting_reply_since
+    assert first is not None
+    loop.request_status = 1
+    loop._serial_write()
+    assert loop.awaiting_reply_since == first, "timed from the oldest unanswered"
+
+
+def test_any_reply_stops_the_silence_clock(loop):
+    loop.awaiting_reply_since = time.time() - 60
+    _rx(loop, driveboard.STATUS_END)
+    assert loop.awaiting_reply_since is None
+
+
+def test_silent_controller_abandons_the_job_and_drops_the_link(loop):
+    loop.device = FakeDevice()
+    _running_job(loop)
+    loop.awaiting_reply_since = time.time() - loop.CONTROLLER_SILENCE_TIMEOUT - 1
+    loop.check_controller_silence()
+    assert loop.stop_processing is True, "the auto-reconnect takes over"
+    assert loop._status["serial"] is False
+    assert loop._status["ready"] is False
+    assert loop.tx_buffer == bytearray()
+    assert loop.job_active is False
+    assert loop.discard_writes is True
+    assert loop.homed is False
+    assert ord(driveboard.CMD_STOP) in loop.device.written
+
+
+def test_silence_under_the_timeout_is_tolerated(loop):
+    loop.device = FakeDevice()
+    loop.awaiting_reply_since = time.time() - loop.CONTROLLER_SILENCE_TIMEOUT + 1
+    loop.check_controller_silence()
+    assert loop.stop_processing is False
+
+
+def test_nothing_asked_nothing_missed(loop):
+    # a fresh connection has asked nothing yet, however long ago it opened
+    loop.device = FakeDevice()
+    loop.awaiting_reply_since = None
+    loop.check_controller_silence()
+    assert loop.stop_processing is False
+
+
+def test_a_reply_waiting_after_a_host_stall_is_read_before_judging(loop):
+    # the answer waits in the OS buffer through a host stall, and is read first
+    loop.awaiting_reply_since = time.time() - 60
+    loop.device = FakeDevice(rx=driveboard.STATUS_END.encode("latin-1"))
+    loop._serial_read()
+    loop.check_controller_silence()
+    assert loop.stop_processing is False
+
+
+class AnsweringDevice(FakeDevice):
+    """Answers every status request with an empty frame, as the firmware does."""
+
+    def write(self, data):
+        data = bytes(data)
+        if ord(driveboard.CMD_STATUS) in data or ord(driveboard.CMD_SUPERSTATUS) in data:
+            self._rx.extend(driveboard.STATUS_END.encode("latin-1"))
+        return super().write(data)
+
+
+def _run_loop(device, timeout=0.5):
+    sl = driveboard.SerialLoopClass()
+    sl.device = device
+    sl.CONTROLLER_SILENCE_TIMEOUT = timeout
+    sl.start()
+    return sl
+
+
+def test_running_loop_drops_a_silent_controller():
+    sl = _run_loop(FakeDevice())
+    try:
+        sl.join(timeout=5)
+        assert not sl.is_alive(), "the loop should have given up on the controller"
+        assert sl._status["serial"] is False
+    finally:
+        sl.stop_processing = True
+        sl.join(timeout=5)
+
+
+def test_running_loop_keeps_an_answering_controller():
+    sl = _run_loop(AnsweringDevice())
+    try:
+        time.sleep(1.5)
+        assert sl.is_alive()
+        assert sl.stop_processing is False
+    finally:
+        sl.stop_processing = True
+        sl.join(timeout=5)
+
+
+def test_running_loop_survives_a_host_stall_longer_than_the_timeout():
+    # holding the lock stalls the serial thread, as heavy host work would
+    sl = _run_loop(AnsweringDevice())
+    try:
+        time.sleep(0.3)
+        with sl.lock:
+            time.sleep(1.2)
+        time.sleep(0.5)
+        assert sl.is_alive()
+        assert sl.stop_processing is False
+    finally:
+        sl.stop_processing = True
+        sl.join(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Interlocks mid-job: the firmware only blanks the beam, so the host pauses
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "flag, name", [(driveboard.INFO_DOOR_OPEN, "door"), (driveboard.INFO_CHILLER_OFF, "chiller")]
+)
+def test_interlock_mid_job_pauses_and_records_why(loop, monkeypatch, flag, name):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    _running_job(loop)
+    _rx(loop, flag, driveboard.STATUS_END)
+    assert loop._paused is True, "stop feeding the buffer"
+    assert loop.request_pause is True, "freeze the controller"
+    assert loop.interrupted == name
+    status = driveboard.status()
+    assert status["interrupted"] == name
+    assert status["paused"] is True
+    loop.request_status = 0
+    loop._serial_write()
+    assert ord(driveboard.CMD_PAUSE) in loop.device.written
+    assert ord("B") not in loop.device.written, "nothing more of the job goes out"
+
+
+def test_interlock_pauses_a_job_still_being_dispatched(loop, monkeypatch):
+    monkeypatch.setattr(driveboard, "_dispatch_thread", threading.get_ident() + 1)
+    _rx(loop, driveboard.INFO_DOOR_OPEN, driveboard.STATUS_END)
+    assert loop._paused is True
+    assert loop.interrupted == "door"
+
+
+def test_interlock_on_an_idle_machine_pauses_nothing(loop):
+    _rx(loop, driveboard.INFO_DOOR_OPEN, driveboard.STATUS_END)
+    assert loop._paused is False
+    assert loop.request_pause is False
+    assert loop.interrupted is None
+
+
+def test_interlock_while_already_paused_is_not_an_interruption(loop):
+    # the beam was already off and the head held, so nothing ran unburnt
+    _running_job(loop)
+    loop._paused = True
+    _rx(loop, driveboard.INFO_DOOR_OPEN, driveboard.STATUS_END)
+    assert loop.request_pause is False
+    assert loop.interrupted is None
+
+
+def test_pause_on_interlock_can_be_turned_off(loop, monkeypatch):
+    monkeypatch.setitem(driveboard.conf, "pause_on_interlock", False)
+    _running_job(loop)
+    _rx(loop, driveboard.INFO_DOOR_OPEN, driveboard.STATUS_END)
+    assert loop._paused is False
+    assert loop.interrupted is None
+
+
+def test_interruption_stands_after_the_interlock_clears(loop, monkeypatch):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    _running_job(loop)
+    _rx(loop, driveboard.INFO_DOOR_OPEN, driveboard.STATUS_END)
+    _rx(loop, driveboard.STATUS_END)
+    driveboard.unpause()
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert driveboard.status()["interrupted"] == "door"
+
+
+def test_interruption_clears_when_the_next_job_starts(loop, monkeypatch):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    loop.interrupted = "chiller"
+    driveboard.job(_good_job())
+    assert driveboard.status()["interrupted"] == ""
+
+
+@pytest.mark.parametrize("key, said", [("door", "door"), ("chiller", "chiller")])
+def test_unpause_refused_while_the_interlock_is_tripped(loop, key, said):
+    loop._paused = True
+    loop._status["info"] = {key: True}
+    with pytest.raises(driveboard.InterlockTripped, match=said):
+        driveboard.unpause()
+    assert loop._paused is True
+    assert loop.request_unpause is False
+
+
+def test_unpause_allowed_once_the_interlock_clears(loop):
+    loop._paused = True
+    loop._status["info"] = {}
+    driveboard.unpause()
+    assert loop._paused is False
+    assert loop.request_unpause is True
+
+
+@pytest.mark.parametrize("key, said", [("door", "door is open"), ("chiller", "chiller is off")])
+def test_job_refused_while_an_interlock_is_tripped(loop, key, said):
+    loop._status["info"] = {key: True}
+    with pytest.raises(driveboard.InterlockTripped, match=said):
+        driveboard.job(_good_job())
+    assert loop.tx_buffer == bytearray()
+    assert loop.job_active is False
+
+
+# ---------------------------------------------------------------------------
+# Write timeouts: requests are retried, a torn chunk stops the job
+# ---------------------------------------------------------------------------
+
+
+def test_send_char_reports_success(loop):
+    loop.device = FakeDevice()
+    assert loop._send_char(driveboard.CMD_STOP) is True
+    loop.device = TimeoutDevice()
+    assert loop._send_char(driveboard.CMD_STOP) is False
+
+
+@pytest.mark.parametrize(
+    "flag, char",
+    [
+        ("request_stop", driveboard.CMD_STOP),
+        ("request_resume", driveboard.CMD_RESUME),
+        ("request_watchdog_resume", driveboard.CMD_RESUME),
+        ("request_pause", driveboard.CMD_PAUSE),
+        ("request_unpause", driveboard.CMD_UNPAUSE),
+    ],
+)
+def test_a_timed_out_request_is_kept_and_retried(loop, flag, char):
+    loop.request_status = 0
+    setattr(loop, flag, True)
+    loop.device = TimeoutDevice()
+    loop._serial_write()
+    assert getattr(loop, flag) is True, "the request never reached the controller"
+    loop.device = FakeDevice()
+    loop._serial_write()
+    assert ord(char) in loop.device.written
+    assert getattr(loop, flag) is False
+
+
+def test_a_timed_out_status_request_is_kept(loop):
+    loop.request_status = 2
+    loop.device = TimeoutDevice()
+    loop._serial_write()
+    assert loop.request_status == 2
+    assert loop.status_requests_sent == 0
+    assert loop.awaiting_reply_since is None
+
+
+@pytest.mark.parametrize("short", [False, True], ids=["timeout", "short_write"])
+def test_a_torn_chunk_stops_the_job_instead_of_resending(loop, short):
+    _running_job(loop)
+    loop.request_status = 0
+    # single commands pass, the chunk gets half way
+    loop.device = TimeoutDevice(max_ok=2, partial=16, short=short)
+    loop._serial_write()
+    assert loop.tx_buffer == bytearray(), "the rest of the job is discarded"
+    assert loop.job_active is False
+    assert loop.discard_writes is True
+    assert loop.request_stop is True
+    assert loop._status["stops"].get("write_timeout") is True
+    sent = len(loop.device.written)
+    loop._serial_write()
+    assert ord(driveboard.CMD_STOP) in loop.device.written[sent:]
+    assert ord("B") not in loop.device.written[sent:], "no part of the chunk is resent"
+
+
+def test_write_timeout_stop_outlasts_frames_until_unstop(loop):
+    _running_job(loop)
+    loop.request_status = 0
+    loop.device = TimeoutDevice(max_ok=2)
+    loop._serial_write()
+    _rx(loop, driveboard.STATUS_END)
+    assert loop._status["stops"].get("write_timeout") is True
+    driveboard.unstop()
+    _rx(loop, driveboard.STATUS_END)
+    assert "write_timeout" not in loop._status["stops"]
+
+
+# ---------------------------------------------------------------------------
+# Low controller memory stops a running job from the backend too
+# ---------------------------------------------------------------------------
+
+
+def _stack(val):
+    return encode_param(driveboard.INFO_STACK_CLEARANCE, val).decode("latin-1")
+
+
+def test_low_memory_mid_job_stops_it(loop, capsys):
+    _running_job(loop)
+    _rx(loop, _stack(driveboard.STACKCLEAR_STOP - 1), driveboard.STATUS_END)
+    assert loop.request_stop is True
+    assert loop.tx_buffer == bytearray()
+    assert loop.job_active is False
+    assert "low on memory" in capsys.readouterr().out
+
+
+def test_memory_at_the_threshold_lets_the_job_run(loop):
+    _running_job(loop)
+    _rx(loop, _stack(driveboard.STACKCLEAR_STOP), driveboard.STATUS_END)
+    assert loop.request_stop is False
+    assert loop.job_active is True
+
+
+def test_low_memory_on_an_idle_machine_stops_nothing(loop):
+    _rx(loop, _stack(10), driveboard.STATUS_END)
+    assert loop.request_stop is False
+
+
+def test_job_refused_once_the_controller_ran_low_on_memory(loop):
+    # stack clearance is a low-water mark the controller keeps until reset
+    loop._status["stackclear"] = driveboard.STACKCLEAR_STOP - 1
+    with pytest.raises(ValueError, match="memory"):
+        driveboard.job(_good_job())
+    assert loop.tx_buffer == bytearray()
+
+
+# ---------------------------------------------------------------------------
+# Non-finite numbers never reach the wire
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")], ids=str)
+@pytest.mark.parametrize("axis", [0, 1, 2])
+def test_job_rejects_non_finite_coordinates(loop, bad, axis):
+    point = [10.0, 10.0, 0.0]
+    point[axis] = bad
+    job = _good_job()
+    job["defs"][0]["data"] = [[point]]
+    with pytest.raises(ValueError, match="finite"):
+        driveboard.job(job)
+    assert loop.tx_buffer == bytearray()
+
+
+def test_job_rejects_a_non_finite_relative_step(loop):
+    job = _good_job()
+    job["passes"][0]["relative"] = True
+    job["defs"][0]["data"] = [[[1.0, 1.0], [float("nan"), 1.0]]]
+    with pytest.raises(ValueError, match="finite"):
+        driveboard.job(job)
+
+
+def test_job_rejects_a_non_finite_image_position(loop):
+    job = _image_job([float("nan"), 10.0], [20.0, 10.0], _margin_png())
+    job["head"] = {}
+    with pytest.raises(ValueError, match="finite"):
+        driveboard.job(job)
+    assert loop.tx_buffer == bytearray()
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        ["G0", [float("nan"), 10.0, 0.0]],
+        ["G1", [10.0, float("inf"), 0.0]],
+        ["F", float("nan")],
+        ["S", float("inf")],
+    ],
+    ids=["G0", "G1", "F", "S"],
+)
+def test_mill_job_rejects_non_finite_values(loop, item, monkeypatch):
+    monkeypatch.setitem(driveboard.conf, "mill_mode", True)
+    job = {"head": {"kind": "mill"}, "defs": [{"data": [item]}]}
+    with pytest.raises(ValueError, match="finite"):
+        driveboard.job(job)
+    assert loop.tx_buffer == bytearray()
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")], ids=str)
+def test_send_param_refuses_non_finite_values(loop, bad):
+    with pytest.raises(ValueError, match="finite"):
+        loop.send_param(driveboard.PARAM_TARGET_X, bad)
+    assert loop.tx_buffer == bytearray()
+
+
+# ---------------------------------------------------------------------------
+# Reference mode: machine-coordinate moves are absolute whatever came before
+# ---------------------------------------------------------------------------
+
+
+def test_supermove_targets_go_out_in_absolute_mode(loop):
+    driveboard.relative()  # what a relative job or /relative leaves behind
+    loop.tx_buffer = bytearray()
+    driveboard.supermove(x=100.0, y=50.0)
+    buf = bytes(loop.tx_buffer)
+    restore = buf.index(ord(driveboard.CMD_REF_RESTORE))
+    target = buf.index(ord(driveboard.PARAM_TARGET_X))
+    absolute = buf.rindex(ord(driveboard.CMD_REF_ABSOLUTE))
+    assert restore < absolute < target
+
+
+# ---------------------------------------------------------------------------
+# Homing gate: no job until a homing cycle has completed since connect
+# ---------------------------------------------------------------------------
+
+
+def test_a_new_connection_is_not_homed():
+    assert driveboard.SerialLoopClass().homed is False
+
+
+def test_job_refused_before_homing(loop):
+    loop.homed = False
+    with pytest.raises(ValueError, match="homing"):
+        driveboard.job(_good_job())
+    assert loop.tx_buffer == bytearray()
+    assert loop.job_active is False
+
+
+def test_homing_gate_can_be_turned_off(loop, monkeypatch):
+    monkeypatch.setitem(driveboard.conf, "require_homing", False)
+    loop.homed = False
+    driveboard.job(_good_job())
+    assert loop.tx_buffer
+
+
+def _send_homing(loop, answer_first=True):
+    """Queue a homing and put it on the wire behind one status request,
+    whose answer arrives next unless answer_first is off."""
+    loop.homed = False
+    loop.device = FakeDevice()
+    driveboard.homing()
+    loop.request_status = 1
+    loop._serial_write()  # status request, resume, then the homing chunk
+    assert loop.homing_sent_seq == loop.status_requests_sent
+    if answer_first:
+        _rx(loop, driveboard.STATUS_END)
+
+
+def _ask(loop):
+    loop.request_status = 1
+    loop._serial_write()
+
+
+def test_homing_counts_once_a_later_frame_reports_idle(loop):
+    _send_homing(loop, answer_first=False)
+    # this frame answers the request that went out ahead of CMD_HOMING
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+    _ask(loop)
+    _rx(loop, driveboard.STATUS_END)  # still homing, not idle
+    assert loop.homed is False
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is True
+    assert loop.homing_pending is False
+
+
+def test_homing_admits_a_job_once_done(loop):
+    _send_homing(loop)
+    _ask(loop)
+    _rx(loop, driveboard.STATUS_END)  # homing
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    loop._status["ready"] = True
+    driveboard.job(_good_job())
+    assert loop.job_active is True
+
+
+def test_boot_frame_does_not_let_an_early_answer_count_as_homed(loop):
+    # the unasked boot frame would let the answer to the request ahead of
+    # CMD_HOMING pass for one after it
+    loop.status_frames_received += 1  # the boot frame
+    loop.status_requests_sent += 1  # as connect() accounts for it
+    _send_homing(loop, answer_first=False)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+
+
+def test_an_idle_frame_counts_only_after_homing_was_seen_running(loop):
+    # even with the count off by one, idle before busy proves nothing
+    loop.status_frames_received += 1
+    _send_homing(loop, answer_first=False)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+    _ask(loop)
+    _rx(loop, driveboard.STATUS_END)
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is True
+
+
+def test_a_stale_stop_frame_does_not_cancel_homing(loop):
+    loop.status_frames_received += 1
+    _send_homing(loop, answer_first=False)
+    # reports the stop the homing's resume is about to clear
+    _rx(loop, driveboard.ERROR_SERIAL_STOP_REQUEST, driveboard.STATUS_END)
+    assert loop.homing_pending is True
+    _ask(loop)
+    _rx(loop, driveboard.STATUS_END)
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is True
+
+
+def test_a_controller_hello_restarts_the_frame_count(loop):
+    # requests to a rebooting board go unanswered, and it sends one frame unasked
+    loop.status_requests_sent = loop.status_frames_received + 8
+    _rx(loop, driveboard.INFO_HELLO)
+    assert loop.status_requests_sent == loop.status_frames_received + 1
+
+
+def test_a_transmission_error_restarts_the_frame_count(loop):
+    loop.status_requests_sent = loop.status_frames_received + 8
+    _rx(loop, driveboard.ERROR_TRANSMISSION_ERROR, driveboard.STATUS_END)
+    assert loop.status_requests_sent == loop.status_frames_received
+
+
+def test_a_homing_aborted_on_a_limit_does_not_count_once_resumed(loop):
+    # wrong switch, then the operator resumes with the origin unset
+    _send_homing(loop)
+    _ask(loop)
+    _rx(loop, driveboard.STATUS_END)  # homing
+    _ask(loop)
+    _rx(loop, driveboard.ERROR_LIMIT_HIT_X2, driveboard.STATUS_END)
+    driveboard.unstop()
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+
+
+def test_an_unconfirmed_stop_releases_its_hold_in_the_end(loop):
+    loop.device = FakeDevice()
+    driveboard.stop()
+    loop._serial_write()
+    driveboard.unstop()
+    loop.stop_sent_at -= loop.STOP_CONFIRM_TIMEOUT + 1
+    loop.device = FakeDevice()
+    loop._serial_write()
+    assert ord(driveboard.CMD_RESUME) in loop.device.written
+
+
+def test_homing_survives_a_second_stop_frame_before_its_resume(loop):
+    # two stop frames read together, the confirming one and the next
+    loop.device = FakeDevice()
+    driveboard.stop()
+    loop._serial_write()
+    driveboard.homing()
+    stop_frame = driveboard.ERROR_SERIAL_STOP_REQUEST + driveboard.STATUS_END
+    feed(loop, (stop_frame * 2).encode("latin-1"))
+    loop.device = FakeDevice()
+    loop._serial_write()
+    sent = bytes(loop.device.written)
+    assert sent.index(ord(driveboard.CMD_RESUME)) < sent.index(ord(driveboard.CMD_HOMING))
+
+
+def test_homing_does_not_count_before_the_command_is_sent(loop):
+    loop.homed = False
+    driveboard.homing()
+    loop._paused = True  # hold the chunk back
+    for _ in range(3):
+        loop.device = loop.device if isinstance(loop.device, FakeDevice) else FakeDevice()
+        _ask(loop)
+        _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+
+
+def test_limit_hits_during_homing_do_not_cancel_it(loop):
+    _send_homing(loop)
+    _ask(loop)
+    _rx(loop, driveboard.STATUS_END)  # homing
+    _ask(loop)
+    _rx(loop, driveboard.ERROR_LIMIT_HIT_X1, driveboard.STATUS_END)
+    _ask(loop)
+    # a limit still sensed is not a finished homing
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.ERROR_LIMIT_HIT_Y1, driveboard.STATUS_END)
+    assert loop.homed is False
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is True
+
+
+def test_a_stop_during_homing_cancels_it(loop):
+    _send_homing(loop)
+    driveboard.stop()
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+
+
+def test_a_controller_stop_during_homing_cancels_it(loop):
+    _send_homing(loop)
+    _ask(loop)
+    _rx(loop, driveboard.ERROR_SERIAL_STOP_REQUEST, driveboard.STATUS_END)
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+
+
+def test_a_reset_during_homing_cancels_it(loop):
+    _send_homing(loop)
+    _past_grace(loop)
+    _rx(loop, driveboard.INFO_HELLO)
+    _ask(loop)
+    _rx(loop, driveboard.INFO_IDLE_YES, driveboard.STATUS_END)
+    assert loop.homed is False
+
+
+def test_homing_after_a_stop_actually_homes(loop):
+    # homing resumes from the stop, so it lifts the stop's discard as unstop does
+    driveboard.stop()
+    driveboard.homing()
+    assert ord(driveboard.CMD_HOMING) in loop.tx_buffer
+    assert loop.request_resume is True
+
+
+def test_homing_starts_from_unhomed(loop):
+    # a homing that is then cut short must not leave the old homed standing
+    driveboard.homing()
+    assert loop.homed is False

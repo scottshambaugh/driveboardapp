@@ -76,6 +76,8 @@ MAX_PARAM_VALUE = 134217.727
 MIN_FEEDRATE = 0.1  # mm/min
 MAX_FEEDRATE = MAX_PARAM_VALUE  # mm/min
 MAX_DWELL_SECONDS = 10.0
+# stack clearance (bytes) below which a job is stopped, as in frontend/status.js
+STACKCLEAR_STOP = 100
 
 # How long an assist output stays on: one burn, one pass, or the whole job.
 ASSIST_MODES = ("off", "feed", "pass", "job")
@@ -115,6 +117,14 @@ ERROR_LIMIT_HIT_Y1 = "&"
 ERROR_LIMIT_HIT_Y2 = "*"
 ERROR_LIMIT_HIT_Z1 = "+"
 ERROR_LIMIT_HIT_Z2 = "-"
+LIMIT_MARKERS = (
+    ERROR_LIMIT_HIT_X1,
+    ERROR_LIMIT_HIT_X2,
+    ERROR_LIMIT_HIT_Y1,
+    ERROR_LIMIT_HIT_Y2,
+    ERROR_LIMIT_HIT_Z1,
+    ERROR_LIMIT_HIT_Z2,
+)
 
 ERROR_INVALID_MARKER = "#"
 ERROR_INVALID_DATA = ":"
@@ -348,6 +358,28 @@ class SerialLoopClass(threading.Thread):
         self.request_pause = False
         self.request_unpause = False
         self.request_status = 2  # 0: no request, 1: normal request, 2: super request
+        # a resume waits for a frame reporting the stop, or it could overtake it
+        self.stop_unconfirmed = False
+        self.stop_sent_at = 0.0
+        self.STOP_CONFIRM_TIMEOUT = 2.0  # seconds, then the resume goes anyway
+
+        # stops raised by this host, held in every frame until resumed
+        self.host_stops = {}
+        self.CONTROLLER_SILENCE_TIMEOUT = 5.0  # seconds a status request may go unanswered
+        self.awaiting_reply_since = None
+        self.HELLO_GRACE = 3.0  # seconds, opening the port can reset the board twice
+        self.started_at = time.time()
+        self.homed = False
+        self.homing_pending = False
+        self.homing_sent_seq = None  # status requests sent before CMD_HOMING
+        self.homing_seen_busy = False
+        self.status_requests_sent = 0
+        self.status_frames_received = 0
+        self._frame_idle = False
+        self._frame_stopped = False
+        self._frame_hard_stop = False  # any stop but a limit, which homing hits
+        # interlock that paused the job, until the next job
+        self.interrupted = None
 
         self.pdata_count = 0
         self.pdata_nums = [128, 128, 128, 192]
@@ -380,7 +412,7 @@ class SerialLoopClass(threading.Thread):
             # possible keys:
             # x1, x2, y1, y2, z1, z2,
             # requested, buffer, marker, data, command, parameter, transmission,
-            # watchdog
+            # watchdog, and from this host: reset, write_timeout
             "info": {},
             # possible keys: door, chiller
             ### super
@@ -392,6 +424,103 @@ class SerialLoopClass(threading.Thread):
             "pixelwidth": 0.0,
         }
         self._s = copy.deepcopy(self._status)
+
+    def stop_locked(self):
+        """Purge the job and request a controller stop. Caller holds the lock."""
+        self.tx_buffer = bytearray()
+        self.tx_pos = 0
+        self.job_size = 0
+        self.timer.reset()
+        self.job_active = False
+        # a job still being queued would refill the buffer
+        self.discard_writes = True
+        self.clear_discard_after_dispatch = False
+        self.request_stop = True
+        self._paused = False
+        self.homing_pending = False
+
+    def raise_host_stop(self, key):
+        """Hold a stop of this host's own in every frame until resumed."""
+        self.host_stops[key] = True
+        self._status["stops"][key] = True
+
+    def clear_host_stops(self):
+        self.host_stops.clear()
+
+    def _controller_reset(self):
+        """The controller rebooted mid-session: abandon the job and stop."""
+        if time.time() - self.started_at < self.HELLO_GRACE:
+            print("INFO: controller said hello again just after connect")
+            self.firmbuf_used = 0
+            self.stop_unconfirmed = False  # the fresh board holds nothing
+            self.homed = False
+            if self.homing_sent_seq is not None:
+                self.homing_pending = False  # the reboot lost it
+            return
+        print("ERROR: controller reset mid-session, job abandoned, re-home before running")
+        self.stop_locked()
+        self.firmbuf_used = 0
+        self.request_resume = False
+        self.request_watchdog_resume = False
+        self.request_pause = False
+        self.request_unpause = False
+        self.homed = False
+        self.raise_host_stop("reset")
+
+    def _after_status_frame(self):
+        """Act on a complete status frame."""
+        running = self.job_active or (_dispatch_thread is not None and not self.discard_writes)
+        # earlier frames, or any before homing was seen running, may be stale
+        if (
+            self.homing_pending
+            and self.homing_sent_seq is not None
+            and self.status_frames_received > self.homing_sent_seq
+        ):
+            if not self.homing_seen_busy:
+                if not self._frame_idle and not self._frame_stopped:
+                    self.homing_seen_busy = True
+            elif self._frame_hard_stop:
+                self.homing_pending = False
+            elif self._frame_idle and not self._frame_stopped:
+                self.homing_pending = False
+                self.homed = True
+        self._frame_idle = False
+        self._frame_stopped = False
+        self._frame_hard_stop = False
+
+        # the firmware only blanks the beam on an interlock, so pause the job
+        info = self._status["info"]
+        tripped = "door" if info.get("door") else "chiller" if info.get("chiller") else None
+        if tripped and running and not self._paused and conf["pause_on_interlock"]:
+            print(f"WARN: {tripped} interlock tripped mid-job, pausing")
+            self._paused = True
+            self.request_pause = True
+            self.interrupted = tripped
+            self._status["paused"] = True
+
+        if running and self._status["stackclear"] < STACKCLEAR_STOP:
+            print(
+                f"ERROR: controller low on memory (stack clearance "
+                f"{self._status['stackclear']}), stopping the job"
+            )
+            self.stop_locked()
+
+    def check_controller_silence(self):
+        """Drop the connection to a controller that stopped answering."""
+        if self.awaiting_reply_since is None:
+            return
+        if time.time() - self.awaiting_reply_since < self.CONTROLLER_SILENCE_TIMEOUT:
+            return
+        print("ERROR: controller silent, job abandoned, connection dropped")
+        self.stop_locked()
+        try:
+            self._send_char(CMD_STOP)  # in case only its replies are lost
+        except Exception:
+            pass
+        self.homed = False
+        self.stop_processing = True
+        self._status["serial"] = False
+        self._status["ready"] = False
 
     def _guard_foreign_write(self):
         """Refuse anything that is not part of the job on the wire.
@@ -430,6 +559,9 @@ class SerialLoopClass(threading.Thread):
         if self.discard_writes:
             return  # stopped, see discard_writes
         self._guard_foreign_write()
+        # NaN and inf have no encoding
+        if not math.isfinite(val):
+            raise ValueError(f"param {param} value {val} is not a finite number")
         # num to be [-134217.728, 134217.727], [-2**27, 2**27-1]
         # three decimals are retained
         num = int(round((val + 134217.728) * 1000))
@@ -477,6 +609,7 @@ class SerialLoopClass(threading.Thread):
         """Main loop of the serial thread."""
         # last_write = 0
         last_status_request = 0
+        self.started_at = time.time()
         disable_computer_sleep()
         while True:
             if self.stop_processing:
@@ -490,6 +623,7 @@ class SerialLoopClass(threading.Thread):
                         # (1/0.008)*16 = 2000 bytes/s
                         # for raster we need: 10(10000/60.0) = 1660 bytes/s
                         self._serial_write()
+                        self.check_controller_silence()
                         # if time.time()-last_write > 0.01:
                         #     sys.stdout.write('~')
                         # last_write = time.time()
@@ -524,6 +658,8 @@ class SerialLoopClass(threading.Thread):
 
     def _serial_read(self):
         chunk = self.device.read(self.RX_CHUNK_SIZE)
+        if chunk:
+            self.awaiting_reply_since = None
         if conf["print_serial_data"] and chunk != b"":
             timestamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
             print(timestamp + " Receiving: " + prettify_serial(chunk, markers=markers_rx))
@@ -538,6 +674,8 @@ class SerialLoopClass(threading.Thread):
                 elif data_char == STATUS_END:
                     # status frame complete, compile status
                     self._status, self._s = self._s, self._status  # flip
+                    if self.stop_unconfirmed and self._status["stops"]:
+                        self.stop_unconfirmed = False
                     self._status["paused"] = self._paused
                     self._status["serial"] = bool(self.device)
                     if self.job_size == 0:
@@ -558,8 +696,22 @@ class SerialLoopClass(threading.Thread):
                     self._s["ready"] = False
                     self._s["underruns"] = self._status["underruns"]
                     self._s["stackclear"] = self._status["stackclear"]
+                    self._status["stops"].update(self.host_stops)
+                    self.status_frames_received += 1
+                    if self._status["stops"].get("transmission"):
+                        # a garbled pair may have been a status request
+                        self.status_requests_sent = self.status_frames_received
+                    self._after_status_frame()
+            elif data_char == INFO_HELLO:
+                # a rebooting board drops pending requests and sends one frame unasked
+                self.status_requests_sent = self.status_frames_received + 1
+                self._controller_reset()
+                self.pdata_count = 0
             elif 31 < data_num < 65:  ### stop error markers
                 # chr is in [!-@], process flag
+                self._frame_stopped = True
+                if data_char not in LIMIT_MARKERS:
+                    self._frame_hard_stop = True
                 if data_char == ERROR_LIMIT_HIT_X1:
                     self._s["stops"]["x1"] = True
                 elif data_char == ERROR_LIMIT_HIT_X2:
@@ -599,15 +751,7 @@ class SerialLoopClass(threading.Thread):
                 else:
                     print("ERROR: invalid stop error marker")
                 # in stop mode, print recent transmission, unless stop request, or limit
-                if (
-                    data_char != ERROR_SERIAL_STOP_REQUEST
-                    and data_char != ERROR_LIMIT_HIT_X1
-                    and data_char != ERROR_LIMIT_HIT_X2
-                    and data_char != ERROR_LIMIT_HIT_Y1
-                    and data_char != ERROR_LIMIT_HIT_Y2
-                    and data_char != ERROR_LIMIT_HIT_Z1
-                    and data_char != ERROR_LIMIT_HIT_Z2
-                ):
+                if data_char != ERROR_SERIAL_STOP_REQUEST and data_char not in LIMIT_MARKERS:
                     recent_data = self.tx_buffer[max(0, self.tx_pos - 128) : self.tx_pos]
                     print("RECENT TX BUFFER:")
                     for data_num in recent_data:
@@ -619,14 +763,15 @@ class SerialLoopClass(threading.Thread):
                         else:
                             print("\t(invalid)")
                     print("----------------")
-                # stop mode housekeeping
-                self.tx_buffer = bytearray()
-                self.tx_pos = 0
-                self.job_size = 0
-                self.job_active = False
-                self.timer.reset()
+                # stop mode housekeeping. What was queued behind a resume goes out after it.
+                if not self.stop_unconfirmed and not self.request_resume:
+                    self.tx_buffer = bytearray()
+                    self.tx_pos = 0
+                    self.job_size = 0
+                    self.job_active = False
+                    self.timer.reset()
+                    self.device.flushOutput()
                 self._paused = False
-                self.device.flushOutput()
                 self.pdata_count = 0
                 self._s["ready"] = True  # ready but in stop mode
             elif 64 < data_num < 91:  # info flags
@@ -635,6 +780,7 @@ class SerialLoopClass(threading.Thread):
                     # only claimed with an empty rx buffer, so this proves the
                     # firmware consumed everything sent
                     self.last_firmware_idle = time.time()
+                    self._frame_idle = True
                     if not self.tx_buffer:
                         self._s["ready"] = True
                         # Only firmware idle proves its rx buffer and planner
@@ -740,7 +886,9 @@ class SerialLoopClass(threading.Thread):
         """
         if self.request_resume or self.request_watchdog_resume:
             return  # a resume is already on its way
-        if self.request_stop or self.request_pause or self.request_unpause:
+        if self.request_stop or self.stop_unconfirmed:
+            return  # a resume would cancel the stop
+        if self.request_pause or self.request_unpause:
             return  # deliberate host commands take precedence
         if time.time() - self.last_tx_time < self.WATCHDOG_STALL_TIMEOUT:
             return
@@ -757,36 +905,44 @@ class SerialLoopClass(threading.Thread):
             self.request_status = 0
 
     def _serial_write(self):
+        if self.stop_unconfirmed and time.time() - self.stop_sent_at > self.STOP_CONFIRM_TIMEOUT:
+            print("WARN: controller never reported the stop, releasing the held resume")
+            self.stop_unconfirmed = False
         self._catch_watchdog_stall()
         ### sending super commands (handled in serial rx interrupt)
-        if self.request_status == 1:
-            self._send_char(CMD_STATUS)
-            self.request_status = 0
-        elif self.request_status == 2:
-            self._send_char(CMD_SUPERSTATUS)
-            self.request_status = 0
+        # kept until written, so a timed out request is retried
+        if self.request_status in (1, 2):
+            char = CMD_STATUS if self.request_status == 1 else CMD_SUPERSTATUS
+            if self._send_char(char):
+                self.request_status = 0
+                self.status_requests_sent += 1
+                if self.awaiting_reply_since is None:
+                    self.awaiting_reply_since = time.time()
 
         if self.request_stop:
-            self._send_char(CMD_STOP)
-            self.request_stop = False
+            if self._send_char(CMD_STOP):
+                self.request_stop = False
+                self.stop_unconfirmed = True
+                self.stop_sent_at = time.time()
+                self.request_status = 1
 
-        if self.request_resume:
-            self._send_char(CMD_RESUME)
-            self.firmbuf_used = 0  # a resume resets the hardware's rx buffer
-            self.request_resume = False
-            self.reset_status()
-            self.request_status = 2  # super request
+        if self.request_resume and not self.stop_unconfirmed:
+            if self._send_char(CMD_RESUME):
+                self.firmbuf_used = 0  # a resume resets the hardware's rx buffer
+                self.request_resume = False
+                self.reset_status()
+                self.request_status = 2  # super request
 
         if self.request_watchdog_resume:
             # Same command, but the machine kept position and settings through
             # the watchdog stop, so the cached status stays valid and is left
             # standing. Only the stop flag goes.
-            self._send_char(CMD_RESUME)
-            self.firmbuf_used = 0  # a resume resets the hardware's rx buffer
-            self.request_watchdog_resume = False
-            self._s["stops"].pop("watchdog", None)
-            self._status["stops"].pop("watchdog", None)
-            self.request_status = 2  # super request
+            if self._send_char(CMD_RESUME):
+                self.firmbuf_used = 0  # a resume resets the hardware's rx buffer
+                self.request_watchdog_resume = False
+                self._s["stops"].pop("watchdog", None)
+                self._status["stops"].pop("watchdog", None)
+                self.request_status = 2  # super request
 
         # pause/unpause freeze the controller in place (beam off) without
         # discarding its buffer, so motion resumes exactly where it left off.
@@ -794,14 +950,15 @@ class SerialLoopClass(threading.Thread):
         # CMD_RESUME, CMD_UNPAUSE does NOT reset the firmware rx buffer (retained
         # in-flight data keeps streaming), so firmbuf_used is left intact.
         if self.request_pause:
-            self._send_char(CMD_PAUSE)
-            self.request_pause = False
+            if self._send_char(CMD_PAUSE):
+                self.request_pause = False
         if self.request_unpause:
-            self._send_char(CMD_UNPAUSE)
-            self.request_unpause = False
+            if self._send_char(CMD_UNPAUSE):
+                self.request_unpause = False
         ### send buffer chunk
         if self.tx_buffer and len(self.tx_buffer) > self.tx_pos:
-            if not self._paused:
+            # a stopped controller drops commands, so they wait for the resume
+            if not self._paused and not self.stop_unconfirmed:
                 if (self.FIRMBUF_SIZE - self.firmbuf_used) > self.TX_CHUNK_SIZE:
                     self.last_tx_progress = time.time()
                     assumedSent = 0  # bytes that made it out; stays 0 on failure
@@ -827,9 +984,7 @@ class SerialLoopClass(threading.Thread):
                         t_prewrite = time.time()
                         self.last_tx_time = t_prewrite  # feeds the firmware watchdog
                         actuallySent = self.device.write(to_send)
-                        if actuallySent != expectedSent * 2:
-                            print("ERROR: write did not complete")
-                        else:
+                        if actuallySent == expectedSent * 2:
                             assumedSent = expectedSent
                             self.firmbuf_used += assumedSent
                             if self.firmbuf_used > self.FIRMBUF_SIZE:
@@ -837,11 +992,18 @@ class SerialLoopClass(threading.Thread):
                         if time.time() - t_prewrite > 0.1:
                             print("WARN: write delay 1")
                     except serial.SerialTimeoutException:
-                        # transient: don't advance, the chunk is retried next loop
-                        print("ERROR: writeTimeoutError 2")
+                        pass
+                    if not assumedSent:
+                        # resending could repeat bytes or split a pair
+                        print("ERROR: serial write timed out or fell short mid-chunk, stopping")
+                        self.stop_locked()
+                        self.raise_host_stop("write_timeout")
+                        return
+                    if self.homing_pending and ord(CMD_HOMING) in to_send:
+                        # data bytes are all >= 128, so this is the command
+                        self.homing_sent_seq = self.status_requests_sent
 
-                    # only advance past bytes the device accepted; a genuine write
-                    # error propagates to run() which stops processing
+                    # a genuine write error propagates to run() which stops processing
                     self.tx_pos += assumedSent
                 elif time.time() - self.last_tx_progress > self.FIRMBUF_STALL_TIMEOUT:
                     # Either an ack was lost and the tally is stale, or the
@@ -868,10 +1030,10 @@ class SerialLoopClass(threading.Thread):
                 timestamp = datetime.datetime.now().strftime("%H:%M:%S.%f")[:-4]
                 print(timestamp + " Sending: " + prettify_serial(ord(char), markers=markers_tx))
             self.device.write([ord(char), ord(char)])  # by protocol send twice
-            if time.time() - t_prewrite > 0.1:
-                pass
+            return True
         except serial.SerialTimeoutException:
             print("ERROR: writeTimeoutError 1")
+            return False
 
 
 ###########################################################################
@@ -1043,6 +1205,8 @@ def connect(port=None, baudrate=None, verbose=True):
                     raise serial.SerialException
                 data = SerialLoop.device.read(1)
                 if data.find(ord(INFO_HELLO)) > -1:
+                    # the boot status frame follows unasked
+                    SerialLoop.status_requests_sent += 1
                     if verbose:
                         print("Controller says Hello!")
                         print(f"Connected on serial port: {port}")
@@ -1231,6 +1395,9 @@ def status():
         with SerialLoop.lock:
             stats = copy.deepcopy(SerialLoop._status)
             stats["serial"] = connected()  # make sure serial flag is up-to-date
+            stats["homed"] = SerialLoop.homed
+            # a string either way, the frontend compares by value
+            stats["interrupted"] = SerialLoop.interrupted or ""
         return stats
     else:
         return {"serial": False, "ready": False}
@@ -1247,10 +1414,19 @@ def homing():
     """
     global SerialLoop
     with SerialLoop.lock:
+        # homing resumes from a stop, like unstop()
+        if _dispatch_thread is None:
+            SerialLoop.discard_writes = False
+            SerialLoop.clear_discard_after_dispatch = False
         # the resume is only armed once the command is through the guard, and
         # goes out ahead of it, to recover from a stop mode
         SerialLoop.send_command(CMD_HOMING)
         SerialLoop.request_resume = True
+        SerialLoop.clear_host_stops()
+        SerialLoop.homed = False
+        SerialLoop.homing_pending = True
+        SerialLoop.homing_sent_seq = None
+        SerialLoop.homing_seen_busy = False
 
 
 def _clamp_param(name, val, lo, hi):
@@ -1383,6 +1559,8 @@ def supermove(x=None, y=None, z=None):
         if z is not None:
             SerialLoop.send_param(PARAM_OFFSET_Z, 0)
         SerialLoop.send_command(CMD_REF_RESTORE)
+        # machine coordinates are absolute whatever mode the last job left
+        SerialLoop.send_command(CMD_REF_ABSOLUTE)
         # move
         if x is not None:
             SerialLoop.send_param(PARAM_TARGET_X, x)
@@ -1419,6 +1597,20 @@ def rasterdata(data, start, end):
     SerialLoop.send_raster_data(data, start, end)
 
 
+class InterlockTripped(MachineBusy):
+    """Raised when the door is open or the chiller is off."""
+
+
+def _interlock_tripped():
+    """The tripped interlock as the last status frame reports it, or None."""
+    info = SerialLoop._status["info"]
+    if info.get("door"):
+        return "the door is open"
+    if info.get("chiller"):
+        return "the chiller is off"
+    return None
+
+
 def pause():
     """Freeze the machine in place, keeping its job.
 
@@ -1436,8 +1628,12 @@ def pause():
 
 
 def unpause():
+    """Release a pause, unless an interlock would run the job with the beam off."""
     global SerialLoop
     with SerialLoop.lock:
+        tripped = _interlock_tripped()
+        if tripped:
+            raise InterlockTripped(f"cannot resume while {tripped}")
         SerialLoop.request_unpause = True  # release the freeze, resume motion
         SerialLoop._paused = False  # resume feeding the buffer
 
@@ -1446,16 +1642,7 @@ def stop():
     """Force stop condition."""
     global SerialLoop
     with SerialLoop.lock:
-        SerialLoop.tx_buffer = bytearray()
-        SerialLoop.tx_pos = 0
-        SerialLoop.job_size = 0
-        SerialLoop.timer.reset()
-        SerialLoop.job_active = False
-        # a job still being queued would otherwise refill what was just emptied
-        SerialLoop.discard_writes = True
-        SerialLoop.clear_discard_after_dispatch = False
-        SerialLoop.request_stop = True
-        SerialLoop._paused = False
+        SerialLoop.stop_locked()
 
 
 def unstop():
@@ -1467,6 +1654,9 @@ def unstop():
         else:
             SerialLoop.clear_discard_after_dispatch = True
         SerialLoop.request_resume = True
+        SerialLoop.clear_host_stops()
+        # a homing interrupted by a stop has not homed
+        SerialLoop.homing_pending = False
 
 
 @_serialized_operation
@@ -1590,6 +1780,7 @@ def job(jobdict):
     started = False
     try:
         job_stop_guard()
+        job_readiness_guard()
         # placements of one picture share its payload on disk, dispatch reads
         # each def's own data
         resolve_image_data(jobdict)
@@ -1598,6 +1789,9 @@ def job(jobdict):
             return
 
         is_mill = jobdict["head"].get("kind") == "mill"
+        if is_mill and not conf["mill_mode"]:
+            # mill rapids leave the output, here the beam, on
+            raise ValueError("cannot run a mill job on a laser, enable mill_mode for a mill")
         if is_mill:
             if "defs" not in jobdict:
                 print("ERROR: invalid job")
@@ -1622,6 +1816,7 @@ def job(jobdict):
                 SerialLoop.clear_discard_after_dispatch = False
                 SerialLoop.job_active = True
                 SerialLoop._status["ready"] = False
+                SerialLoop.interrupted = None
                 started = True
         try:
             if is_mill:
@@ -1665,6 +1860,25 @@ def job_stop_guard():
         stops = sorted(SerialLoop._status["stops"])
     if stops:
         raise ValueError(f"cannot start a job while stopped ({', '.join(stops)}), clear it first")
+
+
+def job_readiness_guard():
+    """Refuse a job while an interlock is tripped, unhomed, or low on memory."""
+    if SerialLoop is None:
+        return
+    with SerialLoop.lock:
+        tripped = _interlock_tripped()
+        homed = SerialLoop.homed
+        stackclear = SerialLoop._status["stackclear"]
+    if tripped:
+        raise InterlockTripped(f"cannot start a job while {tripped}")
+    if conf["require_homing"] and not homed:
+        raise ValueError("cannot start a job before the machine is homed, run homing first")
+    if stackclear < STACKCLEAR_STOP:
+        raise ValueError(
+            f"cannot start a job, the controller is low on memory "
+            f"(stack clearance {stackclear}), reset it first"
+        )
 
 
 def job_pass_params_validate(jobdict):
@@ -1720,6 +1934,13 @@ def job_pass_params_validate(jobdict):
                 )
 
 
+def _is_finite(val):
+    try:
+        return math.isfinite(val)
+    except TypeError:
+        return False
+
+
 def job_laser_validate(jobdict):
     """
     Validate that the defined passes stay within the work area.
@@ -1742,6 +1963,9 @@ def job_laser_validate(jobdict):
     def check_point(point, passidx, kind):
         if len(point) < 2:
             raise ValueError(f"pass {passidx + 1}: malformed point in {kind}")
+        # NaN compares false against every bound, so it is caught here
+        if not all(_is_finite(v) for v in point[:3]):
+            raise ValueError(f"pass {passidx + 1}: point in {kind} is not a finite number")
         x, y = point[0], point[1]
         x_off, y_off, z_off = offsets
         x_lim = conf["workspace"][0] - x_off
@@ -3156,10 +3380,16 @@ def job_mill_validate(jobdict):
 
     for defidx, def_ in enumerate(jobdict["defs"]):
         for item in def_["data"]:
+            if item[0] in ("F", "S") and not _is_finite(item[1]):
+                raise ValueError(f"def {defidx}: {item[0]}={item[1]} is not a finite number")
             if item[0] in ("G0", "G1"):
                 target = item[1]
                 for i, axis in enumerate(axes):
                     val = target[i]
+                    if not _is_finite(val):
+                        raise ValueError(
+                            f"def {defidx}: {item[0]} {axis}={val} is not a finite number"
+                        )
                     if val < 0 or val > limits[i]:
                         raise ValueError(
                             f"def {defidx}: {item[0]} {axis}={val} beyond "

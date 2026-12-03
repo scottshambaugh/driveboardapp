@@ -70,6 +70,9 @@ conf = {
     "enable_gzip": True,  # allow gzip upload of files / jobs
     "force_gzip": False,  # compress uploads even when the link looks fast
     "home_on_startup": False,
+    "require_homing": True,  # refuse jobs until homed since connect
+    "pause_on_interlock": True,  # pause a job when the door opens or the chiller stops
+    "require_xhr_header": True,  # refuse state-changing requests from other pages
     "mill_mode": False,
     "mill_max_rpm": 18000,
     "alignment_host": None,
@@ -83,6 +86,8 @@ conf_defaults = copy.deepcopy(conf)
 # - serial_port, firmware: Hardware connection settings
 # - mill_mode: Changes frontend, requires restart
 # - users: Security-sensitive, excluded from API
+# Of these, load() reads the ones in fileconfigurable.
+fileconfigurable = ("users", "network_host", "serial_port", "firmware")
 
 userconfigurable = {
     "workspace": "[x,y,z] dimensions of machine's work area in mm.",
@@ -106,6 +111,9 @@ userconfigurable = {
     "split_closed_paths": "Allow seek optimization to burn a closed contour in separate arcs when that saves travel (eg the far sides of a row of circles on the way back). Adjacent arcs still burn as one continuous move. Disable for delicate cuts where an interrupted contour could resume misaligned.",
     "skip_pierce_on_resume": "Skip the pierce dwell when a split contour resumes at a point that is already cut through. Only affects arcs created by split_closed_paths.",
     "home_on_startup": "Automatically perform a homing cycle when the machine first connects.",
+    "require_homing": "Refuse to start a job until the machine has been homed since it connected.",
+    "pause_on_interlock": "Pause a running job when the door opens or the chiller stops, rather than letting it carry on with the beam off.",
+    "require_xhr_header": "Refuse state-changing requests that lack the X-Requested-With header the UI sends, so another web page cannot drive the machine. Disable to call action urls by hand from a browser.",
     "mill_max_rpm": "Maximum spindle RPM.",
     "require_unit": "Whether a physical unit (cm, mm, in) should be required to load SVG files.",
     "force_gzip": "Always compress uploaded jobs. Compression is otherwise used only over a connection the browser reports as slow, since it costs more time than it saves on a local or lan link.",
@@ -332,6 +340,17 @@ def write_json_atomic(path, value, **dump_kwargs):
         raise
 
 
+def _check_firmware_variant(userconf):
+    # the variant sets the switch polarities and pin map
+    name = userconf.get("firmware")
+    if name is None:
+        return
+    hexfile = os.path.join(conf["rootdir"], "firmware", "firmware." + str(name) + ".hex")
+    if not os.path.exists(hexfile):
+        print(f"ERROR: unknown firmware variant '{name}' in config, no {hexfile}")
+        sys.exit(1)
+
+
 def load(configname):
     if configname:
         path = os.path.join(conf["confdir"], "config." + configname + ".json")
@@ -346,9 +365,10 @@ def load(configname):
         with open(path) as fp:
             try:
                 userconf = json.load(fp)
-                for k in list(userconfigurable.keys()):
+                for k in list(userconfigurable.keys()) + list(fileconfigurable):
                     if k in userconf:
                         conf[k] = userconf[k]
+                _check_firmware_variant(userconf)
             except ValueError:
                 print("ERROR: failed to read config file")
     else:

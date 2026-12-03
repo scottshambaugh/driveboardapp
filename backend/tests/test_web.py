@@ -132,9 +132,26 @@ def test_move_allows_inside_workarea(auth_app, monkeypatch):
     calls = []
     monkeypatch.setattr(driveboard, "move", lambda *a, **k: calls.append((a, k)))
     monkeypatch.setattr(driveboard, "intensity", lambda *a, **k: None)
+    monkeypatch.setattr(driveboard, "absolute", lambda: None)
     resp = auth_app.get("/move/100/100/0")
     assert resp.status_int == 200
     assert calls, "move should be issued for an in-bounds target"
+
+
+@pytest.mark.parametrize(
+    "path", ["/move/100/100/0", "/movex/100", "/movey/100", "/movez/0"], ids=str
+)
+def test_bounded_moves_set_absolute_mode_first(auth_app, monkeypatch, path):
+    # a relative job or /relative call can leave relative mode set
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    monkeypatch.setattr(driveboard, "target_in_workarea", lambda *a, **k: True)
+    calls = []
+    monkeypatch.setattr(driveboard, "intensity", lambda *a, **k: calls.append("intensity"))
+    monkeypatch.setattr(driveboard, "absolute", lambda: calls.append("absolute"))
+    monkeypatch.setattr(driveboard, "move", lambda *a, **k: calls.append("move"))
+    auth_app.get(path)
+    assert "absolute" in calls
+    assert calls.index("absolute") < calls.index("move")
 
 
 def test_movex_rejects_outside_workarea(auth_app, monkeypatch):
@@ -832,7 +849,10 @@ def test_a_slow_request_does_not_hold_up_the_stop_button(monkeypatch):
     auth = base64.b64encode(b"laser:laser").decode()
 
     def get(path, timeout=10):
-        req = urllib.request.Request(base + path, headers={"Authorization": "Basic " + auth})
+        req = urllib.request.Request(
+            base + path,
+            headers={"Authorization": "Basic " + auth, "X-Requested-With": "XMLHttpRequest"},
+        )
         return urllib.request.urlopen(req, timeout=timeout).read()
 
     try:
@@ -872,7 +892,10 @@ def test_a_slow_request_does_not_hold_up_the_pause_button(monkeypatch):
     auth = base64.b64encode(b"laser:laser").decode()
 
     def get(path, timeout=10):
-        req = urllib.request.Request(base + path, headers={"Authorization": "Basic " + auth})
+        req = urllib.request.Request(
+            base + path,
+            headers={"Authorization": "Basic " + auth, "X-Requested-With": "XMLHttpRequest"},
+        )
         return urllib.request.urlopen(req, timeout=timeout).read()
 
     try:
@@ -895,6 +918,7 @@ def test_a_jog_during_a_dispatch_is_refused_not_a_server_error(auth_app, monkeyp
     monkeypatch.setattr(driveboard, "connected", lambda: True)
     monkeypatch.setattr(driveboard, "target_in_workarea", lambda *a, **k: True)
     monkeypatch.setattr(driveboard, "intensity", lambda *a, **k: None)
+    monkeypatch.setattr(driveboard, "absolute", lambda: None)
 
     def busy(*a, **k):
         raise driveboard.MachineBusy("a job is being sent to the machine")
@@ -941,3 +965,232 @@ def test_concurrent_status_polls_reconnect_only_once(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Job admission through the routes, against the real driver
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def live(auth_app, loop, monkeypatch):
+    """The web app wired to a real serial loop, idle and homed."""
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    monkeypatch.setattr(web, "_get", lambda name, library=False: MINIMAL_DBA)
+    return {"app": auth_app, "loop": loop}
+
+
+def _run_both(app, job=MINIMAL_DBA):
+    """Run a job by name and directly, returning both responses."""
+    by_name = app.get("/run/x", expect_errors=True)
+    direct = app.post("/run", {"load_request": json.dumps({"job": job})}, expect_errors=True)
+    return by_name, direct
+
+
+@pytest.mark.parametrize("key, said", [("door", "door is open"), ("chiller", "chiller is off")])
+def test_run_refused_while_an_interlock_is_tripped(live, key, said):
+    live["loop"]._status["info"] = {key: True}
+    for resp in _run_both(live["app"]):
+        assert resp.status_int == 422
+        assert said in resp.text
+    assert live["loop"].tx_buffer == bytearray()
+
+
+def test_run_refused_before_homing(live):
+    live["loop"].homed = False
+    for resp in _run_both(live["app"]):
+        assert resp.status_int == 422
+        assert "homing" in resp.text
+    assert live["loop"].tx_buffer == bytearray()
+
+
+def test_run_refuses_a_non_finite_coordinate(live):
+    job = json.loads(MINIMAL_DBA)
+    job["passes"] = [{"items": [0]}]
+    job["defs"][0]["data"] = [[[float("nan"), 10.0, 0.0]]]
+    resp = live["app"].post(
+        "/run", {"load_request": json.dumps({"job": json.dumps(job)})}, expect_errors=True
+    )
+    assert resp.status_int == 422
+    assert "finite" in resp.text
+    assert live["loop"].tx_buffer == bytearray()
+
+
+def test_unpause_refused_while_the_door_is_open(live):
+    live["loop"]._paused = True
+    live["loop"]._status["info"] = {"door": True}
+    resp = live["app"].get("/unpause", expect_errors=True)
+    assert resp.status_int == 409
+    assert "door" in resp.text
+    assert live["loop"]._paused is True
+
+
+# ---------------------------------------------------------------------------
+# Request forgery: state-changing routes need the header jQuery adds
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def bare_app():
+    """Logged in, but without the X-Requested-With header, as a request a
+    cross-site page makes the browser send."""
+    import webtest
+
+    app = webtest.TestApp(bottle.default_app())
+    app.authorization = ("Basic", ("laser", "laser"))
+    return app
+
+
+FORGEABLE = [
+    "/run/somejob",
+    "/pulse",
+    "/flash/driveboardusb",
+    "/flash",
+    "/build",
+    "/reset",
+    "/config/grid_mm/10",
+    "/confserial/COM9",
+    "/homing",
+    "/unstop",
+    "/pause",
+    "/unpause",
+    "/move/10/10/0",
+    "/supermove/10/10/0",
+    "/jog/10/0/0",
+    "/retract",
+    "/relative",
+    "/feedrate/1000",
+    "/intensity/50",
+    "/air_on",
+    "/offset/1/1/0",
+    "/absoffset/1/1/0",
+    "/remove/somejob",
+    "/clear",
+    "/load_library/somejob",
+    "/save_preset/p/1000/50/0.2/0",
+]
+
+
+@pytest.mark.parametrize("path", FORGEABLE)
+def test_state_changing_get_without_the_header_is_refused(bare_app, monkeypatch, path):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    touched = []
+    for name in (
+        "job",
+        "pulse",
+        "flash",
+        "build",
+        "reset",
+        "homing",
+        "unstop",
+        "pause",
+        "unpause",
+        "move",
+        "supermove",
+        "relative",
+        "feedrate",
+        "intensity",
+        "air_on",
+        "offset",
+        "absoffset",
+        "absolute",
+    ):
+        monkeypatch.setattr(driveboard, name, lambda *a, _n=name, **k: touched.append(_n))
+    monkeypatch.setattr(web, "write_config_fields", lambda *a: touched.append("config"))
+    monkeypatch.setattr(web, "_clear", lambda *a: touched.append("clear"))
+    resp = bare_app.get(path, expect_errors=True)
+    assert resp.status_int == 403
+    assert "X-Requested-With" in resp.text
+    assert not touched
+
+
+@pytest.mark.parametrize("path", ["/run", "/load", "/temp"])
+def test_state_changing_post_without_the_header_is_refused(bare_app, monkeypatch, path):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    started = []
+    monkeypatch.setattr(driveboard, "job", lambda j: started.append(j))
+    resp = bare_app.post(
+        path, {"load_request": json.dumps({"job": MINIMAL_DBA, "name": "x"})}, expect_errors=True
+    )
+    assert resp.status_int == 403
+    assert not started
+
+
+def test_the_header_lets_the_same_request_through(auth_app, monkeypatch):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    pulsed = []
+    monkeypatch.setattr(driveboard, "pulse", lambda: pulsed.append(True))
+    assert auth_app.get("/pulse").status_int == 200
+    assert pulsed
+
+
+def test_another_header_value_is_refused(bare_app, monkeypatch):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    monkeypatch.setattr(driveboard, "pulse", lambda: None)
+    resp = bare_app.get("/pulse", headers={"X-Requested-With": "Form"}, expect_errors=True)
+    assert resp.status_int == 403
+
+
+@pytest.mark.parametrize(
+    "path", ["/status", "/config", "/confserial", "/listing", "/listing_library", "/app.html"]
+)
+def test_read_only_routes_need_no_header(bare_app, monkeypatch, path):
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    monkeypatch.setattr(driveboard, "status", lambda: {"serial": True, "ready": True})
+    assert bare_app.get(path).status_int == 200
+
+
+def test_stop_needs_no_header(bare_app, monkeypatch):
+    # forging a stop is harmless, and it has to stay reachable by hand
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    stopped = []
+    monkeypatch.setattr(driveboard, "stop", lambda: stopped.append(True))
+    assert bare_app.get("/stop").status_int == 200
+    assert stopped
+
+
+def test_the_header_check_can_be_turned_off(bare_app, monkeypatch):
+    monkeypatch.setitem(conf, "require_xhr_header", False)
+    monkeypatch.setattr(driveboard, "connected", lambda: True)
+    pulsed = []
+    monkeypatch.setattr(driveboard, "pulse", lambda: pulsed.append(True))
+    assert bare_app.get("/pulse").status_int == 200
+    assert pulsed
+
+
+def test_only_read_only_routes_and_stop_are_exempt():
+    # anything new is guarded by default, this pins down what is not
+    exempt = {(r.method, r.rule) for r in bottle.default_app().routes if r.config.get("xhr_exempt")}
+    assert ("GET", "/stop") in exempt
+    for method, rule in exempt:
+        assert method == "GET" or rule in ("/optimize_fill", "/job_preview"), rule
+    for rule in ("/run", "/load", "/temp"):
+        assert ("POST", rule) not in exempt
+    for rule in ("/run/<jobname>", "/pulse", "/config/<key>/<value:path>", "/unstop"):
+        assert ("GET", rule) not in exempt
+
+
+# ---------------------------------------------------------------------------
+# The stock login on an open bind
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("host", ["", "0.0.0.0", "192.168.1.20"])
+def test_default_login_on_an_open_bind_warns(monkeypatch, host):
+    monkeypatch.setitem(conf, "network_host", host)
+    monkeypatch.setitem(conf, "users", {"laser": "laser"})
+    warning = web.default_login_warning()
+    assert warning and "laser/laser" in warning and "network_host" in warning
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "::1"])
+def test_default_login_on_loopback_is_fine(monkeypatch, host):
+    monkeypatch.setitem(conf, "network_host", host)
+    monkeypatch.setitem(conf, "users", {"laser": "laser"})
+    assert web.default_login_warning() is None
+
+
+def test_changed_login_is_fine(monkeypatch):
+    monkeypatch.setitem(conf, "network_host", "")
+    monkeypatch.setitem(conf, "users", {"laser": "s3cret"})
+    assert web.default_login_warning() is None

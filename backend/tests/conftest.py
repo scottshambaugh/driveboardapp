@@ -72,17 +72,25 @@ def loop(monkeypatch):
     import driveboard
 
     sl = driveboard.SerialLoopClass()
-    # A controller accepting a new job has reported its buffers idle.
+    # A controller accepting a new job has reported its buffers idle, and has
+    # been homed. Tests of the homing gate clear this themselves.
     sl._status["ready"] = True
+    sl.homed = True
     monkeypatch.setattr(driveboard, "SerialLoop", sl)
     return sl
 
 
 @pytest.fixture
 def app():
-    """A webtest client wrapping the real bottle WSGI app (routes registered)."""
+    """A webtest client wrapping the real bottle WSGI app (routes registered).
+
+    It sends the X-Requested-With header jQuery adds to every UI request, so
+    state-changing routes pass the request forgery guard.
+    """
     import bottle
     import web  # noqa: F401  (import registers routes on the default app)
     import webtest
 
-    return webtest.TestApp(bottle.default_app())
+    return webtest.TestApp(
+        bottle.default_app(), extra_environ={"HTTP_X_REQUESTED_WITH": "XMLHttpRequest"}
+    )

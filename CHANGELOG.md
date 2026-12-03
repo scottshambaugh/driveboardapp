@@ -6,6 +6,12 @@
 - Fixed a stop during motion planning corrupting the controller's I/O pins, which could mask the door interlock, leave an assist on, or disable the laser until reset
 - Fixed several sudden jumps between standstill and full speed that risked lost steps: at the end of raster lines, when a move arrives late, and when resuming from a pause
 - Homing now only accepts its home switches, so a stop or the far-side switch during homing leaves the origin unset
+- Jobs are refused until the machine is homed, and while the door is open or the chiller is off. Opening the door or losing the chiller mid-job pauses it. Toggled with the new `require_homing` and `pause_on_interlock` config settings
+- A controller that restarts, goes silent, runs low on memory, or misses a serial write now stops the job
+- Other web pages can no longer drive the machine through the browser, toggled with the new `require_xhr_header` config setting
+- Gcode files only run when `mill_mode` is set, and NaN or infinite values are refused
+- `firmware` and `serial_port` are now read from `config.json`, so non-default boards flash and run their own firmware
+- Fixed several race conditions in the stop, resume and homing handling
 
 ## v26.08.1 (August 17, 2026)
 ### New Features

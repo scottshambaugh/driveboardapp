@@ -61,6 +61,38 @@ def machine_busy_plugin(callback):
 bottle.default_app().install(machine_busy_plugin)
 
 
+class XhrGuardPlugin:
+    """Answer 403 to a state-changing request without X-Requested-With.
+
+    Another page cannot add the header without a CORS preflight, which is never
+    granted. Routes marked xhr_exempt are read-only, or the stop.
+    """
+
+    name = "xhr_guard"
+    api = 2
+
+    def apply(self, callback, route):
+        if route.config.get("xhr_exempt"):
+            return callback
+
+        def wrapper(*args, **kwargs):
+            if (
+                conf["require_xhr_header"]
+                and bottle.request.get_header("X-Requested-With") != "XMLHttpRequest"
+            ):
+                raise bottle.HTTPResponse(
+                    "Refused, request lacks the X-Requested-With header the UI sends "
+                    "(see require_xhr_header in docs/configure.md).",
+                    403,
+                )
+            return callback(*args, **kwargs)
+
+        return wrapper
+
+
+bottle.default_app().install(XhrGuardPlugin())
+
+
 def checkserial(func):
     """Decorator to call function only when machine connected."""
 
@@ -91,37 +123,37 @@ def _frontend_file(filename, *subdirs):
     return response
 
 
-@bottle.route("/")
+@bottle.route("/", xhr_exempt=True)
 def default_handler():
     return _frontend_file("app.html")
 
 
-@bottle.route("/<file>")
+@bottle.route("/<file>", xhr_exempt=True)
 def static_bin_handler(file):
     return _frontend_file(file)
 
 
-@bottle.route("/css/<path:path>")
+@bottle.route("/css/<path:path>", xhr_exempt=True)
 def static_css_handler(path):
     return _frontend_file(path, "css")
 
 
-@bottle.route("/fonts/<path:path>")
+@bottle.route("/fonts/<path:path>", xhr_exempt=True)
 def static_font_handler(path):
     return _frontend_file(path, "fonts")
 
 
-@bottle.route("/js/<path:path>")
+@bottle.route("/js/<path:path>", xhr_exempt=True)
 def static_js_handler(path):
     return _frontend_file(path, "js")
 
 
-@bottle.route("/img/<path:path>")
+@bottle.route("/img/<path:path>", xhr_exempt=True)
 def static_img_handler(path):
     return _frontend_file(path, "img")
 
 
-@bottle.route("/favicon.ico")
+@bottle.route("/favicon.ico", xhr_exempt=True)
 def favicon_handler():
     return _frontend_file("favicon.ico", "img")
 
@@ -143,7 +175,7 @@ def temp():
     return json.dumps(os.path.basename(filename))
 
 
-@bottle.route("/download/<filename>/<dlname>")
+@bottle.route("/download/<filename>/<dlname>", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def download(filename, dlname):
     print("requesting: " + filename)
@@ -153,7 +185,7 @@ def download(filename, dlname):
 ### LOW-LEVEL
 
 
-@bottle.route("/config")
+@bottle.route("/config", xhr_exempt=True)
 @bottle.route("/config/<key>/<value:path>")
 @bottle.auth_basic(checkuser)
 def config(key=None, value=None):
@@ -185,7 +217,7 @@ def config(key=None, value=None):
             return json.dumps({"status": "error", "message": "Not a user-configurable key."})
 
 
-@bottle.route("/confserial")
+@bottle.route("/confserial", xhr_exempt=True)
 @bottle.route("/confserial/<port>")
 @bottle.auth_basic(checkuser)
 def confserial(port=None):
@@ -197,7 +229,7 @@ def confserial(port=None):
         return conf["serial_port"]
 
 
-@bottle.route("/status")
+@bottle.route("/status", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def status():
     global time_reconnect_last
@@ -327,6 +359,7 @@ def move(x, y, z):
         if not driveboard.target_in_workarea(x, y, z):
             bottle.abort(400, "move target outside work area")
         driveboard.intensity(0)
+        driveboard.absolute()  # the bounds check assumes absolute
         driveboard.move(x, y, z)
     return "{}"
 
@@ -339,6 +372,7 @@ def movex(x):
         if not driveboard.target_in_workarea(x=x):
             bottle.abort(400, "move target outside work area")
         driveboard.intensity(0)
+        driveboard.absolute()  # the bounds check assumes absolute
         driveboard.move(x=x)
     return "{}"
 
@@ -351,6 +385,7 @@ def movey(y):
         if not driveboard.target_in_workarea(y=y):
             bottle.abort(400, "move target outside work area")
         driveboard.intensity(0)
+        driveboard.absolute()  # the bounds check assumes absolute
         driveboard.move(y=y)
     return "{}"
 
@@ -363,6 +398,7 @@ def movez(z):
         if not driveboard.target_in_workarea(z=z):
             bottle.abort(400, "move target outside work area")
         driveboard.intensity(0)
+        driveboard.absolute()  # the bounds check assumes absolute
         driveboard.move(z=z)
     return "{}"
 
@@ -856,7 +892,7 @@ def load():
     return json.dumps(name)
 
 
-@bottle.route("/load_result/<token>")
+@bottle.route("/load_result/<token>", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def load_result(token):
     """Wait for a progressive load's optimization to finish.
@@ -878,8 +914,8 @@ def load_result(token):
     return json.dumps({"name": entry["name"]})
 
 
-@bottle.route("/listing")
-@bottle.route("/listing/<kind>")
+@bottle.route("/listing", xhr_exempt=True)
+@bottle.route("/listing/<kind>", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def listing(kind=None):
     """List all queue jobs by name."""
@@ -895,7 +931,7 @@ def listing(kind=None):
     return json.dumps(files)
 
 
-@bottle.route("/get/<jobname>")
+@bottle.route("/get/<jobname>", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def get(jobname="woot"):
     """Get a queue job in .dba format."""
@@ -951,7 +987,7 @@ def clear():
 ### LIBRARY
 
 
-@bottle.route("/listing_library")
+@bottle.route("/listing_library", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def listing_library():
     """List all library jobs by name."""
@@ -959,7 +995,7 @@ def listing_library():
     return json.dumps({"files": files, "path": os.path.join(conf["rootdir"], "library")})
 
 
-@bottle.route("/get_library/<jobname>")
+@bottle.route("/get_library/<jobname>", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def get_library(jobname):
     """Get a library job in .dba format."""
@@ -1003,7 +1039,7 @@ def _read_presets():
         return presets
 
 
-@bottle.route("/listing_presets")
+@bottle.route("/listing_presets", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 def listing_presets():
     """List all preset settings."""
@@ -1089,7 +1125,7 @@ def run_direct():
     return "{}"
 
 
-@bottle.route("/optimize_fill", method="POST")
+@bottle.route("/optimize_fill", method="POST", xhr_exempt=True)
 def optimize_fill():
     """Optimize fill path data according to fill_mode setting.
 
@@ -1178,7 +1214,7 @@ def _preview_run():
                 _preview_result = outcome
 
 
-@bottle.route("/job_preview", method="POST")
+@bottle.route("/job_preview", method="POST", xhr_exempt=True)
 def job_preview():
     """Queue the seek lines and run time of a job, for the job view.
 
@@ -1222,7 +1258,7 @@ def job_preview():
     return json.dumps({"token": token})
 
 
-@bottle.route("/job_preview/<token:int>")
+@bottle.route("/job_preview/<token:int>", xhr_exempt=True)
 def job_preview_result(token):
     """Collect a queued preview. Returns {"pending": true} until it is done."""
     with _preview_lock:
@@ -1252,7 +1288,7 @@ def unpause():
     return "{}"
 
 
-@bottle.route("/stop")
+@bottle.route("/stop", xhr_exempt=True)
 @bottle.auth_basic(checkuser)
 @checkserial
 def stop_():
@@ -1310,13 +1346,27 @@ def reset():
     return "{}"
 
 
-@bottle.route("/hello/<name>")
+@bottle.route("/hello/<name>", xhr_exempt=True)
 def hello(name):
     return bottle.template("<b>Hello {{name}}</b>!", name=name)
 
 
 ###############################################################################
 ###############################################################################
+
+
+def default_login_warning():
+    """A warning when the stock login guards a server open to the network, else None."""
+    host = conf["network_host"]
+    if host == "localhost" or host == "::1" or host.startswith("127."):
+        return None
+    if conf["users"].get("laser") != "laser":
+        return None
+    return (
+        "WARN: the default laser/laser login is in use and the server listens on "
+        f"{host or 'all interfaces'}, so anyone on the network can drive the laser. "
+        f"Set network_host to 127.0.0.1, or change users, in {config_module.configpath}"
+    )
 
 
 class ThreadingWSGIServer(socketserver.ThreadingMixIn, wsgiref.simple_server.WSGIServer):
@@ -1393,6 +1443,9 @@ def start(browser=False, debug=False):
     print("-----------------------------------------------------------------------------")
     print(f"Starting server at http://127.0.0.1:{conf['network_port']}/")
     print("-----------------------------------------------------------------------------")
+    warning = default_login_warning()
+    if warning:
+        print(warning)
     driveboard.connect_withfind()
     # open web-browser
     if browser:

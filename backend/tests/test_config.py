@@ -91,3 +91,56 @@ def test_concurrent_config_updates_are_not_lost(isolated_config):
     with open(path) as fp:
         data = json.load(fp)
     assert data == {f"field_{i}": i for i in range(20)}
+
+
+def test_load_applies_users_and_network_host(isolated_config):
+    # editable in the file only, never through the /config route
+    config = isolated_config
+    path = os.path.join(config.conf["confdir"], "config.login.json")
+    with open(path, "w") as fp:
+        json.dump({"users": {"op": "s3cret"}, "network_host": "127.0.0.1"}, fp)
+
+    config.load("login")
+    assert config.conf["users"] == {"op": "s3cret"}
+    assert config.conf["network_host"] == "127.0.0.1"
+
+
+def test_file_only_keys_stay_out_of_the_api(isolated_config):
+    config = isolated_config
+    for key in config.fileconfigurable:
+        assert key not in config.userconfigurable
+
+
+def test_safety_defaults():
+    import config
+
+    assert config.conf_defaults["require_homing"] is True
+    assert config.conf_defaults["pause_on_interlock"] is True
+    assert config.conf_defaults["require_xhr_header"] is True
+    assert config.conf_defaults["home_on_startup"] is False
+    for key in ("require_homing", "pause_on_interlock", "require_xhr_header"):
+        assert key in config.userconfigurable
+
+
+def test_load_applies_firmware_and_serial_port(isolated_config):
+    # the variant sets interlock polarity and homing direction
+    config = isolated_config
+    path = os.path.join(config.conf["confdir"], "config.gecko.json")
+    with open(path, "w") as fp:
+        json.dump({"firmware": "driveboardusbgecko", "serial_port": "COM7"}, fp)
+
+    config.load("gecko")
+    assert config.conf["firmware"] == "driveboardusbgecko"
+    assert config.conf["serial_port"] == "COM7"
+
+
+def test_load_refuses_an_unknown_firmware_variant(isolated_config):
+    import pytest
+
+    config = isolated_config
+    path = os.path.join(config.conf["confdir"], "config.typo.json")
+    with open(path, "w") as fp:
+        json.dump({"firmware": "driveboardusbgeko"}, fp)
+
+    with pytest.raises(SystemExit):
+        config.load("typo")
