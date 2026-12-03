@@ -11,6 +11,7 @@
 - Other web pages can no longer drive the machine through the browser, toggled with the new `require_xhr_header` config setting
 - Gcode files only run when `mill_mode` is set, and NaN or infinite values are refused
 - `firmware` and `serial_port` are now read from `config.json`, so non-default boards flash and run their own firmware
+- Ctrl/Cmd+Enter no longer starts a job while the run button is disabled
 - Fixed several race conditions in the stop, resume and homing handling
 
 ## v26.08.1 (August 17, 2026)

@@ -21,13 +21,15 @@ function status_init() {
     stackclear: Infinity, // minimal stack clearance (must stay above 0)
     progress: 1.0,
     remaining: [0.0, 0.0], // modelled seconds left, [this pass, whole job]
+    interrupted: "", // interlock that paused the last job, "" when none
 
     //// stop conditions
     // indicated when key present
     stops: { dirty: true },
     // possible keys:
     // x1, x2, y1, y2, z1, z2,
-    // requested, buffer, marker, data, command, parameter, transmission
+    // requested, buffer, marker, data, command, parameter, transmission,
+    // reset, write_timeout
 
     info: { dirty: true },
     // possible keys: door, chiller
@@ -400,6 +402,23 @@ var status_handlers = {
       jobhandler.showDuration(jobhandler.duration);
     }
   },
+  interrupted: function (status) {
+    // shown until the next job starts
+    if (status.interrupted) {
+      var what =
+        status.interrupted == "door"
+          ? "the door opened"
+          : "the chiller stopped";
+      var text =
+        "Job paused because " +
+        what +
+        ". Part of it may have run with the beam off, check the piece.";
+      $("#job_info_interrupted").html(text).show();
+      $().uxmessage("warning", text);
+    } else {
+      $("#job_info_interrupted").html("").hide();
+    }
+  },
   //// stop conditions
   stops: function (status) {
     // reset all stop error indicators
@@ -421,6 +440,10 @@ var status_handlers = {
       .removeClass("label-danger")
       .addClass("label-success");
     $("#status_transmission")
+      .removeClass("label-danger")
+      .addClass("label-success");
+    $("#status_reset").removeClass("label-danger").addClass("label-success");
+    $("#status_write_timeout")
       .removeClass("label-danger")
       .addClass("label-success");
     $("#run_btn").removeClass("disabled");
@@ -497,6 +520,24 @@ var status_handlers = {
         $("#status_transmission")
           .removeClass("label-success")
           .addClass("label-danger");
+      }
+      if (status.stops.reset) {
+        $("#status_reset")
+          .removeClass("label-success")
+          .addClass("label-danger");
+        $().uxmessage(
+          "error",
+          "The controller restarted, so the job was abandoned. Run homing before going on.",
+        );
+      }
+      if (status.stops.write_timeout) {
+        $("#status_write_timeout")
+          .removeClass("label-success")
+          .addClass("label-danger");
+        $().uxmessage(
+          "error",
+          "Sending to the controller timed out, so the job was stopped.",
+        );
       }
       if (!$.isEmptyObject(status.stops)) {
         $("#run_btn").addClass("disabled");

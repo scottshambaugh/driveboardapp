@@ -127,8 +127,7 @@ test("waiting ignores the progress the machine is still reporting", () => {
 });
 
 test("waiting holds when the machine goes idle again under it", () => {
-  // run can be pressed by keyboard while the machine is busy with something
-  // else, since the shortcut does not go by the button's disabled class. That
+  // run can be pressed just as the machine finishes something else, and that
   // something finishing is not this job starting.
   const app = fresh();
   app.status_handle_message(machine({ ready: false }));
@@ -213,6 +212,56 @@ test("the chiller reports separately from the door", () => {
   assert.ok(app.dom.$("#status_chiller").hasClass("label-warning"));
   assert.ok(app.dom.$("#status_door").hasClass("label-success"));
   assert.equal(app.dom.disabled("#pulse_btn"), true);
+});
+
+test("a controller reset shows as itself, locks the controls and says to home", () => {
+  const app = fresh();
+  app.status_handle_message(
+    machine({ stops: { reset: true, requested: true } }),
+  );
+  assert.ok(app.dom.$("#status_reset").hasClass("label-danger"));
+  assert.equal(app.dom.disabled("#run_btn"), true);
+  assert.ok(
+    app.dom.messages.some((m) => m.level === "error" && /homing/.test(m.text)),
+  );
+  app.status_handle_message(machine({ stops: {} }));
+  assert.ok(app.dom.$("#status_reset").hasClass("label-success"));
+});
+
+test("a write timeout shows as itself", () => {
+  const app = fresh();
+  app.status_handle_message(machine({ stops: { write_timeout: true } }));
+  assert.ok(app.dom.$("#status_write_timeout").hasClass("label-danger"));
+  assert.ok(app.dom.$("#status_reset").hasClass("label-success"));
+  assert.equal(app.dom.disabled("#run_btn"), true);
+});
+
+for (const [what, said] of [
+  ["door", /door opened/],
+  ["chiller", /chiller stopped/],
+]) {
+  test(`a job interrupted by the ${what} warns until the next job`, () => {
+    const app = fresh();
+    app.status_handle_message(machine({ interrupted: what }));
+    const note = app.dom.el("#job_info_interrupted");
+    assert.equal(note.visible, true);
+    assert.match(note.html, said);
+    assert.match(note.html, /beam off/);
+    assert.ok(app.dom.messages.some((m) => m.level === "warning"));
+    // the backend clears it when the next job starts
+    app.status_handle_message(machine({ interrupted: "" }));
+    assert.equal(app.dom.el("#job_info_interrupted").visible, false);
+  });
+}
+
+test("a second interruption after a cleared one warns again", () => {
+  const app = fresh();
+  app.status_handle_message(machine({ interrupted: "door" }));
+  app.status_handle_message(machine({ interrupted: "" }));
+  app.dom.reset_messages();
+  app.status_handle_message(machine({ interrupted: "chiller" }));
+  assert.equal(app.dom.el("#job_info_interrupted").visible, true);
+  assert.ok(app.dom.messages.some((m) => m.level === "warning"));
 });
 
 test("the controller running low on memory presses stop", () => {

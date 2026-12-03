@@ -148,6 +148,7 @@
             <span class="glyphicon glyphicon-info-sign" style="color:#888888"></span>
           </a>
           <span id="job_info_length"></span><span id="job_info_duration"></span><span id="job_info_remaining"></span>
+          <span id="job_info_interrupted" class="label label-warning" style="display:none; white-space:normal"></span>
         </div>
 
         <!-- pulse button -->
@@ -354,6 +355,9 @@
               <span id="status_parameter" class="label label-default status_hw">Parameter</span>
             </li><li>
               <span id="status_transmission" class="label label-default status_hw">Transmission</span>
+            </li><li>
+              <span id="status_reset" class="label label-default status_hw" title="the controller restarted, run homing">Controller reset</span>
+              <span id="status_write_timeout" class="label label-default status_hw">Write timeout</span>
             </li>
             <!-- <li role="separator" class="divider"></li> -->
             <li class="dropdown-header">Warnings</li>

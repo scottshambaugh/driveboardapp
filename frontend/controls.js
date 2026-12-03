@@ -1,3 +1,12 @@
+function controls_click_if_enabled(selector) {
+  // stops set the disabled class, a running job the attribute
+  var btn = $(selector);
+  if (btn.hasClass("disabled") || btn.prop("disabled")) {
+    return;
+  }
+  btn.trigger("click");
+}
+
 function controls_ready() {
   // dropdown //////////////////////////////////////////////////////////////
 
@@ -677,12 +686,12 @@ function controls_ready() {
   });
 
   Mousetrap.bind(["command+enter", "ctrl+enter"], function (e) {
-    $("#run_btn").trigger("click");
+    controls_click_if_enabled("#run_btn");
     return false;
   });
 
   Mousetrap.bind(["command+shift+enter", "ctrl+shift+enter"], function (e) {
-    $("#boundary_btn").trigger("click");
+    controls_click_if_enabled("#boundary_btn");
     return false;
   });
 
